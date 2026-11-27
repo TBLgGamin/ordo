@@ -13,7 +13,7 @@ function pane(over: Partial<ManagedPane> = {}): ManagedPane {
 }
 
 const claude = (over: Partial<ManagedPane> = {}): ManagedPane =>
-	pane({ agentSession: { agent: "claude", id: "s1" }, ...over })
+	pane({ agentSession: { agent: "claude", id: "s1" }, foreground: "claude", ...over })
 
 describe("agentOf", () => {
 	test("prefers the agent session, then foreground, then the running program", () => {
@@ -30,6 +30,16 @@ describe("agentOf", () => {
 	test("plain shells and non-agent programs have no agent", () => {
 		expect(agentOf(pane())).toBeUndefined()
 		expect(agentOf(pane({ foreground: "vim", running: "vim notes.txt" }))).toBeUndefined()
+	})
+
+	test("a reported agent session counts only while a program is still in the foreground", () => {
+		const session = { agent: "claude", id: "s1" }
+		// running as its npm runtime: the hook names the agent
+		expect(agentOf(pane({ agentSession: session, foreground: "node" }))).toBe("claude")
+		expect(agentOf(pane({ agentSession: session, running: "claude --resume" }))).toBe("claude")
+		// the agent quit back to its shell prompt: the stale session no longer counts
+		expect(agentOf(pane({ agentSession: session }))).toBeUndefined()
+		expect(agentOf(pane({ agentSession: session, running: "git status" }))).toBeUndefined()
 	})
 })
 

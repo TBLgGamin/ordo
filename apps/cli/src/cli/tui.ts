@@ -12,7 +12,7 @@ import {
 	StyledText,
 	TextRenderable,
 } from "@opentui/core"
-import type { AgentActivity } from "../app/activity"
+import { type AgentActivity, agentOf } from "../app/activity"
 import { Orchestrator } from "../app/orchestrator"
 import { ordoDir } from "../core/session"
 import { animateOnce, attachAnimations, spin } from "./anim"
@@ -571,22 +571,36 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	}
 
 	// --- the office ------------------------------------------------------------------
-	/** What the office shows for each pane right now. */
+	/** Panes the office showed last time, so the ones whose agent quit can walk out. */
+	let officeShown = new Set<string>()
+
+	/** What the office shows: one character per pane with a coding agent running in it. */
 	function officeInputs(): ActorInput[] {
-		return orchestrator.paneList.map((p) => {
+		const inputs: ActorInput[] = []
+		for (const p of orchestrator.paneList) {
+			if (agentOf(p) === undefined) continue
 			const reported = agentStatus.get(p.id)
-			return {
+			inputs.push({
 				id: p.id,
 				color: p.color,
 				activity: activity.get(p.id),
 				status: reported?.status,
 				task: reported?.task,
-			}
-		})
+			})
+		}
+		return inputs
 	}
 
 	function syncOffice(): void {
-		if (view === "office") office.sync(officeInputs())
+		if (view !== "office") return
+		const inputs = officeInputs()
+		const shown = new Set(inputs.map((i) => i.id))
+		// an agent that quit while its pane lives on leaves through the door, not in a blink
+		for (const id of officeShown) {
+			if (!shown.has(id) && orchestrator.paneList.some((p) => p.id === id)) office.leave(id)
+		}
+		officeShown = shown
+		office.sync(inputs)
 	}
 
 	/** Slide the sidebar (and the margin beside it) between shown (0) and gone (1). */
@@ -615,7 +629,8 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		const { stations, pairPrompt, warning } = loadStations(join(ordoDir(), "office.json"))
 		if (warning) appendLog(warning, "warn")
 		office.show(stations, pairPrompt)
-		office.sync(officeInputs())
+		officeShown = new Set()
+		syncOffice()
 		office.setReveal(0)
 		root.padding = 0
 		header.paddingX = OFFICE_GUTTER

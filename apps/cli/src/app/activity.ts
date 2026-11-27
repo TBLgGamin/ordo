@@ -71,16 +71,20 @@ const DONE_GLYPHS: Record<string, true> = {
 	"◼": true,
 }
 
-/** The agent program running in a pane, or undefined for a plain shell. */
+/**
+ * The agent program running in a pane right now, or undefined for a plain shell. The agent
+ * session its hook reported names the agent but outlives it (only the next shell command clears
+ * it), so it counts only while the daemon still sees a program in the foreground: the agent
+ * itself, or its runtime (`node` for npm installs). A shell back at its prompt reports none.
+ */
 export function agentOf(pane: ManagedPane): string | undefined {
 	const reported = pane.agentSession?.agent
-	if (reported) return reported
-	if (pane.foreground && AGENT_PROGRAMS.has(pane.foreground)) return pane.foreground
+	if (pane.foreground && AGENT_PROGRAMS.has(pane.foreground)) return reported ?? pane.foreground
 	if (pane.running) {
 		const program = programOf(pane.running)
-		if (program && AGENT_PROGRAMS.has(program)) return program
+		if (program && AGENT_PROGRAMS.has(program)) return reported ?? program
 	}
-	return undefined
+	return reported && pane.foreground !== undefined ? reported : undefined
 }
 
 /** Heuristics over the last rendered screen text of a pane. */
