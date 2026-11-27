@@ -229,6 +229,63 @@ function copilotHome(ctx: SetupContext): string {
 	return ctx.env.COPILOT_HOME ?? join(ctx.home, ".copilot")
 }
 
+const HOOK_MARK = "__agent-session"
+
+/** Forward slashes, quoted only when needed: valid in bash, cmd and PowerShell alike. */
+function shellArg(p: string): string {
+	const s = p.replace(/\\/g, "/")
+	return /\s/.test(s) ? `"${s}"` : s
+}
+
+export const CLAUDE_HOOK_COMMAND = `${shellArg(BUN_EXE)} run ${shellArg(ENTRY_PATH)} ${HOOK_MARK} claude`
+
+function hookCommands(entry: unknown): string[] {
+	const hooks = asObject(entry).hooks
+	if (!Array.isArray(hooks)) return []
+	return hooks.map((h) => asObject(h).command).filter((c): c is string => typeof c === "string")
+}
+
+function isOrdoHookEntry(entry: unknown): boolean {
+	return hookCommands(entry).some((c) => c.includes(` ${HOOK_MARK} `))
+}
+
+/** Register the SessionStart hook that reports Claude Code's session id to the daemon. */
+function claudeHookMerge(existing: string | null): MergeOutcome {
+	let parsed: Record<string, unknown>
+	if (existing === null) {
+		parsed = {}
+	} else {
+		let value: unknown
+		try {
+			value = JSON.parse(existing)
+		} catch {
+			return { action: "skipped", detail: "unparseable config file" }
+		}
+		if (!value || typeof value !== "object" || Array.isArray(value)) {
+			return { action: "skipped", detail: "unexpected config shape" }
+		}
+		parsed = value as Record<string, unknown>
+	}
+	if (
+		parsed.hooks !== undefined &&
+		(typeof parsed.hooks !== "object" || parsed.hooks === null || Array.isArray(parsed.hooks))
+	) {
+		return { action: "skipped", detail: "unexpected hooks shape" }
+	}
+	const hooks = asObject(parsed.hooks)
+	const list = Array.isArray(hooks.SessionStart) ? (hooks.SessionStart as unknown[]) : []
+	const ours = list.filter(isOrdoHookEntry)
+	if (ours.length === 1 && hookCommands(ours[0]).includes(CLAUDE_HOOK_COMMAND)) {
+		return { action: "unchanged" }
+	}
+	hooks.SessionStart = [
+		...list.filter((e) => !isOrdoHookEntry(e)),
+		{ hooks: [{ type: "command", command: CLAUDE_HOOK_COMMAND }] },
+	]
+	parsed.hooks = hooks
+	return { action: "write", content: JSON.stringify(parsed, null, 2) }
+}
+
 const DESCRIPTORS: AgentDescriptor[] = [
 	{
 		id: "claude",
@@ -299,6 +356,12 @@ const DESCRIPTORS: AgentDescriptor[] = [
 		configPath: (ctx) => join(ctx.home, ".factory", "mcp.json"),
 		merge: jsonMerge("mcpServers", TYPED_STDIO_ENTRY, pointsAtOrdo),
 	},
+	{
+		id: "claude-hook",
+		detect: { exe: "claude" },
+		configPath: (ctx) => join(ctx.home, ".claude", "settings.json"),
+		merge: claudeHookMerge,
+	},
 ]
 
 function runDescriptor(d: AgentDescriptor, ctx: SetupContext): SetupResult {
@@ -337,6 +400,33 @@ export function ensureAgentIntegrations(
 		which: opts.which ?? ((e) => Bun.which(e)),
 	}
 	return DESCRIPTORS.map((d) => runDescriptor(d, ctx))
+}
+
+/** Remove ordo's SessionStart hook from Claude Code's settings (used by the uninstaller). */
+export function removeAgentHooks(baseDir: string = homedir()): void {
+	const path = join(baseDir, ".claude", "settings.json")
+	try {
+		if (!existsSync(path)) return
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+		const root = parsed as Record<string, unknown>
+		const hooks = asObject(root.hooks)
+		if (!Array.isArray(hooks.SessionStart)) return
+		const list = hooks.SessionStart as unknown[]
+		const kept = list.filter((e) => !isOrdoHookEntry(e))
+		if (kept.length === list.length) return
+		if (kept.length > 0) {
+			hooks.SessionStart = kept
+		} else {
+			delete hooks.SessionStart
+		}
+		if (Object.keys(hooks).length === 0) {
+			delete root.hooks
+		} else {
+			root.hooks = hooks
+		}
+		atomicWrite(path, JSON.stringify(root, null, 2))
+	} catch {}
 }
 
 function platformAppData(baseDir: string, env: Record<string, string | undefined>): string {

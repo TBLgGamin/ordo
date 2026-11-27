@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { ensureAgentIntegrations, type SetupResult } from "../src/core/agentSetup"
+import {
+	CLAUDE_HOOK_COMMAND,
+	ensureAgentIntegrations,
+	removeAgentHooks,
+	type SetupResult,
+} from "../src/core/agentSetup"
 
 let base: string
 beforeEach(() => {
@@ -73,7 +78,9 @@ describe("ensureAgentIntegrations (always-on trio)", () => {
 		const text = readFileSync(codexPath(), "utf8")
 		expect(text).toContain("[model]")
 		expect(text).toContain("[mcp_servers.ordo]")
-		expect(byTool(ensureAgentIntegrations(base, { which: none }), "codex")?.action).toBe("unchanged")
+		expect(byTool(ensureAgentIntegrations(base, { which: none }), "codex")?.action).toBe(
+			"unchanged",
+		)
 	})
 
 	test("codex: rewrites a stale ordo entry (old path) without touching the rest", () => {
@@ -81,7 +88,7 @@ describe("ensureAgentIntegrations (always-on trio)", () => {
 		writeFileSync(
 			codexPath(),
 			[
-				'[model]',
+				"[model]",
 				'name = "gpt"',
 				"",
 				"[mcp_servers.ordo]",
@@ -98,7 +105,7 @@ describe("ensureAgentIntegrations (always-on trio)", () => {
 		)
 		expect(byTool(ensureAgentIntegrations(base, { which: none }), "codex")?.action).toBe("updated")
 		const text = readFileSync(codexPath(), "utf8")
-		expect(text).toContain('[model]')
+		expect(text).toContain("[model]")
 		expect(text).toContain("keep-me")
 		expect(text).not.toContain("X:\\\\old\\\\repo")
 		expect(text).not.toContain("STALE")
@@ -108,7 +115,9 @@ describe("ensureAgentIntegrations (always-on trio)", () => {
 		}
 		expect(parsed.mcp_servers.ordo.args).toContain("mcp")
 		expect(parsed.mcp_servers.other.command).toBe("keep-me")
-		expect(byTool(ensureAgentIntegrations(base, { which: none }), "codex")?.action).toBe("unchanged")
+		expect(byTool(ensureAgentIntegrations(base, { which: none }), "codex")?.action).toBe(
+			"unchanged",
+		)
 	})
 
 	test("codex: unparseable toml is skipped, not clobbered", () => {
@@ -203,5 +212,102 @@ describe("ensureAgentIntegrations (detection-gated agents)", () => {
 		expect(byTool(ensureAgentIntegrations(base, { which: none }), "gemini")?.action).toBe(
 			"unchanged",
 		)
+	})
+})
+
+describe("claude SessionStart hook", () => {
+	const settingsPath = () => join(base, ".claude", "settings.json")
+	const readSettings = () => JSON.parse(readFileSync(settingsPath(), "utf8"))
+	const ordoEntries = (list: Array<{ hooks?: Array<{ command?: string }> }>) =>
+		list.filter((e) => e.hooks?.some((h) => h.command?.includes(" __agent-session ")))
+
+	test("writes one SessionStart entry, then is idempotent", () => {
+		mkdirSync(join(base, ".claude"), { recursive: true })
+		const first = ensureAgentIntegrations(base, { which: none })
+		expect(byTool(first, "claude-hook")?.action).toBe("created")
+		const list = readSettings().hooks.SessionStart
+		expect(list).toHaveLength(1)
+		expect(list[0].hooks).toEqual([{ type: "command", command: CLAUDE_HOOK_COMMAND }])
+		expect(CLAUDE_HOOK_COMMAND).toEndWith(" __agent-session claude")
+
+		const second = ensureAgentIntegrations(base, { which: none })
+		expect(byTool(second, "claude-hook")?.action).toBe("unchanged")
+	})
+
+	test("is skipped when claude is not detected", () => {
+		const results = ensureAgentIntegrations(base, { which: none })
+		expect(byTool(results, "claude-hook")?.action).toBe("skipped")
+		expect(existsSync(settingsPath())).toBe(false)
+	})
+
+	test("keeps the user's own hooks and unrelated keys", () => {
+		mkdirSync(join(base, ".claude"), { recursive: true })
+		const mine = { hooks: [{ type: "command", command: "echo mine" }] }
+		writeFileSync(
+			settingsPath(),
+			JSON.stringify({
+				theme: "dark",
+				hooks: { SessionStart: [mine], Stop: [{ hooks: [] }] },
+			}),
+		)
+		ensureAgentIntegrations(base, { which: none })
+		const s = readSettings()
+		expect(s.theme).toBe("dark")
+		expect(s.hooks.Stop).toEqual([{ hooks: [] }])
+		expect(s.hooks.SessionStart[0]).toEqual(mine)
+		expect(ordoEntries(s.hooks.SessionStart)).toHaveLength(1)
+	})
+
+	test("replaces a stale ordo entry instead of duplicating it", () => {
+		mkdirSync(join(base, ".claude"), { recursive: true })
+		writeFileSync(
+			settingsPath(),
+			JSON.stringify({
+				hooks: {
+					SessionStart: [
+						{
+							hooks: [
+								{ type: "command", command: "bun run /old/place/index.ts __agent-session claude" },
+							],
+						},
+					],
+				},
+			}),
+		)
+		const r = ensureAgentIntegrations(base, { which: none })
+		expect(byTool(r, "claude-hook")?.action).toBe("updated")
+		const list = readSettings().hooks.SessionStart
+		expect(list).toHaveLength(1)
+		expect(list[0].hooks[0].command).toBe(CLAUDE_HOOK_COMMAND)
+	})
+
+	test("unparseable settings are skipped, not clobbered", () => {
+		mkdirSync(join(base, ".claude"), { recursive: true })
+		writeFileSync(settingsPath(), "{ not json")
+		const r = ensureAgentIntegrations(base, { which: none })
+		expect(byTool(r, "claude-hook")?.action).toBe("skipped")
+		expect(readFileSync(settingsPath(), "utf8")).toBe("{ not json")
+	})
+
+	test("removeAgentHooks leaves only the user's entries", () => {
+		mkdirSync(join(base, ".claude"), { recursive: true })
+		const mine = { hooks: [{ type: "command", command: "echo mine" }] }
+		writeFileSync(
+			settingsPath(),
+			JSON.stringify({ theme: "dark", hooks: { SessionStart: [mine] } }),
+		)
+		ensureAgentIntegrations(base, { which: none })
+		expect(ordoEntries(readSettings().hooks.SessionStart)).toHaveLength(1)
+
+		removeAgentHooks(base)
+		expect(readSettings()).toEqual({ theme: "dark", hooks: { SessionStart: [mine] } })
+	})
+
+	test("removeAgentHooks drops emptied containers and tolerates missing files", () => {
+		removeAgentHooks(base)
+		mkdirSync(join(base, ".claude"), { recursive: true })
+		ensureAgentIntegrations(base, { which: none })
+		removeAgentHooks(base)
+		expect(readSettings()).toEqual({})
 	})
 })

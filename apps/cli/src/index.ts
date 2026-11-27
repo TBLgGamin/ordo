@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { type LaunchIntent, openCommandCenter, parseInWindowArgs } from "./cli/launch"
+import type { LaunchIntent } from "./cli/launch"
 import { usageText } from "./cli/usage"
 import { AGENT_PROGRAMS, parseArgValue } from "./core/config"
 import { OrdoError, reportError } from "./core/errors"
@@ -11,13 +11,25 @@ async function runInWindow(intent: LaunchIntent) {
 		import("./cli/theme"),
 	])
 	const renderer = await createCliRenderer({ exitOnCtrlC: false, targetFps: 30, useMouse: true })
-	// Near-black with a cast of the accent, derived from ORDO_SELECT_COLOR.
+	// Neutral near-black; the accent (ORDO_SELECT_COLOR) is the only hue.
 	renderer.setBackgroundColor(BG)
 	await runOrchestrator(renderer, intent)
 }
 
 async function main() {
 	const sub = Bun.argv[2]
+	// Every branch imports its module lazily: hooks, `send`, tab completion and pane
+	// clients are short-lived and must not load the window manager or the TUI.
+	if (sub === "__agent-session") {
+		const { runAgentSessionHook } = await import("./cli/agentHook")
+		await runAgentSessionHook(Bun.argv[3])
+		return
+	}
+	if (sub === "__unhook") {
+		const { removeAgentHooks } = await import("./core/agentSetup")
+		removeAgentHooks()
+		return
+	}
 	if (sub === "mcp") {
 		const { runMcpServer } = await import("./mcp/server")
 		await runMcpServer()
@@ -80,10 +92,12 @@ async function main() {
 		return
 	}
 	if (sub === "__in-window") {
+		const { parseInWindowArgs } = await import("./cli/launch")
 		await runInWindow(parseInWindowArgs(Bun.argv.slice(3)))
 		return
 	}
 	if (sub === undefined) {
+		const { openCommandCenter } = await import("./cli/launch")
 		await openCommandCenter({ kind: "launcher" })
 		return
 	}
@@ -99,12 +113,14 @@ async function main() {
 			)
 		}
 		const seed = agent || name || cwd ? { agent, name, cwd } : undefined
+		const { openCommandCenter } = await import("./cli/launch")
 		await openCommandCenter({ kind: "new", seed })
 		return
 	}
 	if (sub === "restore") {
 		const name = Bun.argv[3]
 		if (!name) throw new OrdoError("restore requires a session name", { exitCode: 2 })
+		const { openCommandCenter } = await import("./cli/launch")
 		await openCommandCenter({ kind: "restore", name })
 		return
 	}

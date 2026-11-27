@@ -20,7 +20,7 @@
 	},
 	"dependencies": {
 		"@modelcontextprotocol/sdk": "^1.29.0",
-		"@opentui/core": "^0.4.2",
+		"@opentui/core": "^0.9.9",
 		"@xterm/addon-serialize": "^0.14.0",
 		"@xterm/headless": "^6.0.0",
 		"node-llama-cpp": "^3.19.0",

@@ -1,4 +1,6 @@
+import type { AgentSession } from "../core/relaunch"
 import type { Direction } from "../platform"
+import type { AgentActivity } from "./activity"
 
 /** Window title each satellite gets — its (unique) pane name, used to find its HWND. */
 export function satelliteTitle(id: string): string {
@@ -44,6 +46,10 @@ export interface ManagedPane {
 	lastCommand?: string
 	/** Whitelisted foreground program (e.g. "vim"), reported by the agent. */
 	foreground?: string
+	/** Exact command line executing in the pane right now (shell integration), if any. */
+	running?: string
+	/** Agent conversation open in the pane, reported by the agent's own hook. */
+	agentSession?: AgentSession
 	createdAt: number
 }
 
@@ -52,3 +58,4 @@ export type OrchestratorEvent =
 	| { type: "panes-changed" }
 	| { type: "message"; from: string; to: string; text: string; color?: string }
 	| { type: "status"; pane: string; status: string; task?: string; color?: string }
+	| { type: "activity"; pane: string; activity: AgentActivity }

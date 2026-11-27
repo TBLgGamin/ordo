@@ -17,8 +17,9 @@ import {
 	writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
-import type { Direction, Rect } from "../platform"
-import { isDirection } from "../platform"
+import type { Direction, Rect } from "../platform/types"
+import { isDirection } from "../platform/types"
+import type { AgentSession } from "./relaunch"
 import { pickUniqueName } from "./names"
 import { ordoBaseDir } from "./paths"
 
@@ -35,6 +36,10 @@ export interface SatelliteState {
 	 * RESTORE_PROGRAMS.
 	 */
 	foreground?: string
+	/** Exact command line that was running when saved (shell integration). */
+	running?: string
+	/** Agent conversation open in this pane when saved; restore resumes it. */
+	agentSession?: AgentSession
 	rect: Rect
 	/** True once the user has moved or resized this pane independently. */
 	anchored?: boolean
@@ -97,9 +102,14 @@ export function scrollbackDir(sessionName: string): string {
 	return join(sessionsDir(), `${sessionName}.scrollback`)
 }
 
-/** Capture-file path for one pane's scrollback. */
-export function scrollbackPath(sessionName: string, paneId: string): string {
-	return join(scrollbackDir(sessionName), `${paneId}.log`)
+/** Terminal-state snapshot of one pane (written by the daemon). */
+export function snapshotPath(sessionName: string, paneId: string): string {
+	return join(scrollbackDir(sessionName), `${paneId}.snap`)
+}
+
+/** Seed file a restored PowerShell pane prints before its first prompt. */
+export function seedPath(sessionName: string, paneId: string): string {
+	return join(scrollbackDir(sessionName), `${paneId}.seed`)
 }
 
 /**
@@ -174,6 +184,15 @@ export function loadSession(name: string): SessionState | null {
 	for (const satellite of state.satellites as SatelliteState[]) {
 		if (satellite.anchored !== undefined && typeof satellite.anchored !== "boolean") {
 			delete satellite.anchored
+		}
+		if (satellite.running !== undefined && typeof satellite.running !== "string") {
+			delete satellite.running
+		}
+		if (satellite.agentSession !== undefined) {
+			const a = satellite.agentSession as unknown as Record<string, unknown> | null
+			if (!a || typeof a !== "object" || typeof a.agent !== "string" || typeof a.id !== "string") {
+				delete satellite.agentSession
+			}
 		}
 	}
 	if (typeof state.updatedAt !== "string") state.updatedAt = ""

@@ -60,6 +60,13 @@ export class SocketWriter {
 		this.fireEmpty()
 	}
 
+	/** Drop everything queued (the caller resynchronises the peer) and re-arm overflow detection. */
+	reset(): void {
+		this.queue.length = 0
+		this.queued = 0
+		this.overflowed = false
+	}
+
 	onEmpty(cb: () => void): void {
 		if (this.queue.length === 0) {
 			cb()

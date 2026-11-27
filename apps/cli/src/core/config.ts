@@ -88,13 +88,11 @@ export const RESTORE_PROGRAMS: ReadonlySet<string> = parseProgramList(
 )
 
 /**
- * How many lines of scrollback the headless emulator keeps when reconstructing a
- * pane's screen for restore. More = longer history restored, larger work. Override
- * with ORDO_SCROLLBACK.
+ * How many lines of scrollback the daemon's terminal model keeps per pane. It
+ * bounds what a re-attached window can scroll back to and what a cold restore
+ * brings back (~3 MB per pane at 120 columns). Override with ORDO_SCROLLBACK.
  */
-export const SCROLLBACK_LINES = numEnv("ORDO_SCROLLBACK", 1000, 0, 50000)
-
-export const SEED_TIMEOUT_MS = numEnv("ORDO_SEED_TIMEOUT", 5000, 500, 15000)
+export const SCROLLBACK_LINES = numEnv("ORDO_SCROLLBACK", 2000, 0, 50000)
 
 /** Delay (ms) between typing a peer message and pressing Enter, so TUI input boxes settle. */
 export const SEND_ENTER_DELAY_MS = numEnv("ORDO_SEND_ENTER_DELAY", 150, 0, 5000)

@@ -1,5 +1,17 @@
 import { describe, expect, test } from "bun:test"
-import { BG, mixHex, PURPLE, PURPLE_BRIGHT, TRACK_BG } from "../src/cli/theme"
+import {
+	ACCENT,
+	ACCENT_BRIGHT,
+	BG,
+	DANGER,
+	FG,
+	FG_DIM,
+	FG_MUTED,
+	mixHex,
+	SURFACE,
+	SURFACE_HI,
+	WARN,
+} from "../src/cli/theme"
 
 describe("mixHex", () => {
 	test("endpoints return the pure colors", () => {
@@ -21,20 +33,40 @@ describe("mixHex", () => {
 	})
 })
 
-describe("derived shades", () => {
+describe("tokens", () => {
+	const lum = (hex: string) =>
+		Number.parseInt(hex.slice(1, 3), 16) +
+		Number.parseInt(hex.slice(3, 5), 16) +
+		Number.parseInt(hex.slice(5, 7), 16)
+
 	test("all are valid six-digit hex colors", () => {
-		for (const c of [PURPLE, BG, TRACK_BG, PURPLE_BRIGHT]) {
+		for (const c of [
+			ACCENT,
+			ACCENT_BRIGHT,
+			BG,
+			SURFACE,
+			SURFACE_HI,
+			FG,
+			FG_MUTED,
+			FG_DIM,
+			WARN,
+			DANGER,
+		]) {
 			expect(c).toMatch(/^#[0-9a-fA-F]{6}$/)
 		}
 	})
 
-	test("background is darker than the accent, bright is lighter", () => {
-		const lum = (hex: string) =>
-			Number.parseInt(hex.slice(1, 3), 16) +
-			Number.parseInt(hex.slice(3, 5), 16) +
-			Number.parseInt(hex.slice(5, 7), 16)
-		expect(lum(BG)).toBeLessThan(lum(PURPLE))
-		expect(lum(TRACK_BG)).toBeLessThan(lum(PURPLE))
-		expect(lum(PURPLE_BRIGHT)).toBeGreaterThan(lum(PURPLE))
+	test("surfaces step up from the background", () => {
+		expect(lum(BG)).toBeLessThan(lum(SURFACE))
+		expect(lum(SURFACE)).toBeLessThan(lum(SURFACE_HI))
+	})
+
+	test("inks step up from dim to primary", () => {
+		expect(lum(FG_DIM)).toBeLessThan(lum(FG_MUTED))
+		expect(lum(FG_MUTED)).toBeLessThan(lum(FG))
+	})
+
+	test("the bright accent is lighter than the accent", () => {
+		expect(lum(ACCENT_BRIGHT)).toBeGreaterThan(lum(ACCENT))
 	})
 })

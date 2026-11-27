@@ -73,6 +73,8 @@ interface Satellite {
 	appliedHighlight?: string | null
 	/** Consecutive failed attempts to group this window with the center. */
 	groupFailures?: number
+	/** Last valid on-screen rect read for this window; survives it being minimised or closed. */
+	lastRect?: Rect
 }
 
 /** Stop re-trying to group a window after this many consecutive failures. */
@@ -122,6 +124,9 @@ export class LayoutManager {
 
 	/** Animation duration (ms) for slide/resize. 0 = instant. */
 	animMs = 180
+
+	/** Told when a watch tick throws: a failed window call is reported, never fatal to the loop. */
+	onError?: (e: unknown) => void
 
 	/** Per-zone window slide/resize tweening. */
 	private readonly animator = new ZoneAnimator()
@@ -199,13 +204,21 @@ export class LayoutManager {
 	 * Adopt an explicit center rect (used when restoring a saved session).
 	 * Deliberately does NOT touch fold state, so a snapped session can set its
 	 * (already-folded) center rect and then adopt the snap via `adoptSnap`.
+	 * A rect saved on a monitor layout that no longer exists is pulled back onto
+	 * the work area it lands on; the mostly-inside test leaves OS-snapped rects
+	 * (which overhang the work area by the invisible resize frame) untouched.
 	 */
 	setCenterRect(rect: Rect): Rect {
 		if (!this.centerHwnd) return this.center
 		setWindowRect(this.centerHwnd, rect)
-		this.center = { ...rect }
-		this.expectedCenter = { ...rect }
 		this.work = getWorkArea(this.centerHwnd) ?? this.work
+		let applied = rect
+		if (this.work.w > 0 && this.work.h > 0 && !rectMostlyInside(rect, this.work)) {
+			applied = clampToWork(rect, this.work)
+			setWindowRect(this.centerHwnd, applied)
+		}
+		this.center = { ...applied }
+		this.expectedCenter = { ...applied }
 		if (!this.snap) this.bounds = this.work
 		this.dirty = true
 		return this.center
@@ -285,7 +298,7 @@ export class LayoutManager {
 				id: s.id,
 				dir: s.dir,
 				anchored: s.anchored,
-				rect: getWindowRect(s.handle) ?? { x: 0, y: 0, w: 0, h: 0 },
+				rect: getWindowRect(s.handle) ?? s.lastRect ?? { x: 0, y: 0, w: 0, h: 0 },
 			})),
 			snap: this.snap
 				? { kind: this.snap.kind, bounds: { ...this.snap.bounds }, work: { ...this.work } }
@@ -351,12 +364,12 @@ export class LayoutManager {
 	}
 
 	/** Re-tile the zone a satellite belongs to (mapping through the fold remap). */
-	private retileZoneFor(logicalDir: Direction): void {
+	private retileZoneFor(logicalDir: Direction, instant = false): void {
 		if (this.foldPlan?.mode === "overlap") {
 			this.cascadeOverlap(false)
 			return
 		}
-		this.retile(this.effectiveDir(logicalDir))
+		this.retile(this.effectiveDir(logicalDir), instant)
 	}
 
 	/**
@@ -385,13 +398,16 @@ export class LayoutManager {
 		}
 	}
 
-	/** Register a satellite window and tile its zone. */
-	add(id: string, handle: WindowHandle, dir: Direction): void {
+	/**
+	 * Register a satellite window and tile its zone. `instant` skips the slide
+	 * animation (session restore opens many windows; one final relayout settles them).
+	 */
+	add(id: string, handle: WindowHandle, dir: Direction, instant = false): void {
 		const sat: Satellite = { id, handle, dir, anchored: false, suppressGeometryUntil: 0 }
 		this.sats.set(id, sat)
 		this.groupWithCenter(sat)
 		this.dirty = true
-		this.retileZoneFor(dir)
+		this.retileZoneFor(dir, instant)
 		this.updateFocusHighlight() // a just-spawned pane is usually focused
 	}
 
@@ -444,6 +460,23 @@ export class LayoutManager {
 	}
 
 	/**
+	 * Put the satellites in `order` (restore: their saved slots, not the order their
+	 * windows happened to appear in). Unknown ids keep their relative order at the
+	 * end. Call `relayout()` afterwards to apply it.
+	 */
+	reorder(order: readonly string[]): void {
+		const next = new Map<string, Satellite>()
+		for (const id of order) {
+			const s = this.sats.get(id)
+			if (s) next.set(id, s)
+		}
+		for (const [id, s] of this.sats) if (!next.has(id)) next.set(id, s)
+		this.sats.clear()
+		for (const [id, s] of next) this.sats.set(id, s)
+		this.dirty = true
+	}
+
+	/**
 	 * Forget every satellite without re-tiling — used when closing a session so the
 	 * follow-the-center watcher stops touching windows that are going away.
 	 */
@@ -487,6 +520,12 @@ export class LayoutManager {
 		if (next) setForegroundWindow(next)
 	}
 
+	/** Bring one satellite window to the foreground. */
+	focus(id: string): void {
+		const s = this.sats.get(id)
+		if (s) setForegroundWindow(s.handle)
+	}
+
 	/**
 	 * Watch the center window. A drag only updates its persisted position; satellite
 	 * windows remain exactly where they are, including across monitors. A resize
@@ -498,16 +537,21 @@ export class LayoutManager {
 		this.idlePollMs = intervalMs
 		const tick = () => {
 			if (!this.centerHwnd) return
-			// Observe manual satellite changes first. Otherwise a center move in the
-			// same tick could re-tile a pane before its new anchor was adopted.
-			this.followSatellites()
-			this.followCenter()
-			this.updateFocusHighlight()
-			// Skip while the center is being dragged: grouping repair can hide/show
-			// a window, which would fight the user's drag; idle ticks catch up.
-			if (!this.centerMoving) this.ensureGrouped()
-			const delay = this.centerMoving ? CENTER_FOLLOW_MS : this.idlePollMs
-			this.watchTimer = setTimeout(tick, delay)
+			try {
+				// Observe manual satellite changes first. Otherwise a center move in the
+				// same tick could re-tile a pane before its new anchor was adopted.
+				this.followSatellites()
+				this.followCenter()
+				this.updateFocusHighlight()
+				// Skip while the center is being dragged: grouping repair can hide/show
+				// a window, which would fight the user's drag; idle ticks catch up.
+				if (!this.centerMoving) this.ensureGrouped()
+			} catch (e) {
+				this.onError?.(e)
+			} finally {
+				const delay = this.centerMoving ? CENTER_FOLLOW_MS : this.idlePollMs
+				this.watchTimer = setTimeout(tick, delay)
+			}
 		}
 		this.watchTimer = setTimeout(tick, intervalMs)
 	}
@@ -518,6 +562,7 @@ export class LayoutManager {
 		for (const s of this.sats.values()) {
 			const cur = getWindowRect(s.handle)
 			if (!cur || cur.w <= 0 || cur.h <= 0) continue
+			s.lastRect = cur
 			if (s.anchored) {
 				if (!sameRect(cur, s.observedRect)) {
 					s.observedRect = cur

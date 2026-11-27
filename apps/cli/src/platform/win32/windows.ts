@@ -267,7 +267,11 @@ export function getWindowOwner(handle: WindowHandle): WindowHandle | null {
 const rectScratch = new Int32Array(4) // left, top, right, bottom
 
 export function getWindowRect(handle: WindowHandle): Rect | null {
-	if (!user32().GetWindowRect(asPtr(handle), ptr(rectScratch))) return null
+	const u = user32()
+	// A minimised window reports a parking rect near (-32000, -32000); that is not
+	// where the window lives, so callers must never adopt or save it.
+	if (u.IsIconic(asPtr(handle))) return null
+	if (!u.GetWindowRect(asPtr(handle), ptr(rectScratch))) return null
 	const [left = 0, top = 0, right = 0, bottom = 0] = rectScratch
 	return { x: left, y: top, w: right - left, h: bottom - top }
 }

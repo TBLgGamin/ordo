@@ -6,13 +6,16 @@
  *        retitle the Windows Terminal window — its title must stay the pane id for
  *        the orchestrator to find it;
  *      • optionally (during a restore) drops the ConPTY's startup screen-clear and
- *        cursor-home so the reconstructed screen we just painted isn't wiped. The
- *        suppression ends as soon as the shell prints its first visible character
- *        (its prompt), so later clears (e.g. `cls`) work normally.
+ *        cursor-home so the history we seeded isn't wiped. The suppression ends as
+ *        soon as the shell prints its first visible character (its prompt), so later
+ *        clears (e.g. `cls`) work normally;
+ *      • reports the shell-integration marks the pane's shell emits (OSC 133 prompt /
+ *        command-start, OSC 633;E command line) so the daemon knows what is running.
+ *        OSC 133 stays in the stream (Windows Terminal uses it); OSC 633 is dropped.
  *
- *  - `CommandLineTracker` watches the bytes typed INTO the shell and yields each
- *    completed command line (on Enter), so the orchestrator can record a pane's
- *    last command even though the user types directly into the pane.
+ *  - `CommandLineTracker` watches the bytes typed INTO a shell that has no
+ *    integration and yields each completed command line (on Enter), so the
+ *    orchestrator can still record the pane's last command.
  */
 
 const ESC = 0x1b
@@ -22,6 +25,10 @@ const BEL = 0x07
 const BACKSLASH = 0x5c // for ST = ESC '\'
 const DIGIT_0 = 0x30
 const DIGIT_9 = 0x39
+const OSC_SEMANTIC_PROMPT = 133
+const OSC_COMMAND_LINE = 633
+/** A typed command line is never tracked beyond this many characters. */
+const COMMAND_LINE_MAX = 4096
 
 type State = "normal" | "esc" | "osc" | "csi"
 
@@ -53,11 +60,26 @@ function concatOwned(segs: Uint8Array[]): Uint8Array {
 	return out
 }
 
+/** What a pane's shell integration script reports. */
+export type ShellMark =
+	| { kind: "prompt" }
+	| { kind: "command-start" }
+	| { kind: "command-line"; text: string }
+
+/** Undo the integration scripts' escaping: `\\` → `\` and `\xNN` → that character. */
+export function decodeOscText(s: string): string {
+	return s.replace(/\\(\\|x[0-9a-fA-F]{2})/g, (_m, esc: string) =>
+		esc === "\\" ? "\\" : String.fromCharCode(Number.parseInt(esc.slice(1), 16)),
+	)
+}
+
 export interface TitleStripperOptions {
 	/** Drop the shell's first screen-clear/home (used during restore). */
 	suppressStartupClears?: boolean
 	/** Called with the path whenever the shell reports its cwd via OSC 9;9. */
 	onCwd?: (path: string) => void
+	/** Called for each shell-integration mark (OSC 133 A/C, OSC 633;E). */
+	onMark?: (mark: ShellMark) => void
 }
 
 export class TitleStripper {
@@ -65,13 +87,17 @@ export class TitleStripper {
 	private seq = new Uint8Array(256)
 	private seqLen = 0
 	private oscEscPending = false
+	/** Set while an oversize OSC 633 is being swallowed up to its terminator. */
+	private discarding = false
 	private suppressClears: boolean
 	private readonly onCwd?: (path: string) => void
+	private readonly onMark?: (mark: ShellMark) => void
 	private static readonly MAX_SEQ = 8192
 
 	constructor(opts: TitleStripperOptions = {}) {
 		this.suppressClears = opts.suppressStartupClears ?? false
 		this.onCwd = opts.onCwd
+		this.onMark = opts.onMark
 	}
 
 	private appendSeq(b: number): void {
@@ -157,21 +183,27 @@ export class TitleStripper {
 					}
 					break
 
-				case "osc":
-					this.appendSeq(b)
-					if (this.oscEscPending) {
-						this.oscEscPending = false
-						if (b === BACKSLASH) this.endOsc(segs)
-					} else if (b === BEL) {
-						this.endOsc(segs)
-					} else if (b === ESC) {
-						this.oscEscPending = true
+				case "osc": {
+					const ended = this.oscByteEnds(b)
+					if (this.discarding) {
+						if (ended) this.reset()
+						break
 					}
-					if (this.state === "osc" && this.seqLen > TitleStripper.MAX_SEQ) {
-						this.emitSeq(segs)
-						this.reset()
+					this.appendSeq(b)
+					if (ended) {
+						this.endOsc(segs)
+					} else if (this.seqLen > TitleStripper.MAX_SEQ) {
+						if (this.oscOpcode() === OSC_COMMAND_LINE) {
+							// A very long command line: it must still never reach the window.
+							this.discarding = true
+							this.seqLen = 0
+						} else {
+							this.emitSeq(segs)
+							this.reset()
+						}
 					}
 					break
+				}
 			}
 		}
 		if (runStart >= 0) segs.push(chunk.subarray(runStart, i))
@@ -204,6 +236,16 @@ export class TitleStripper {
 		return false
 	}
 
+	/** Feed one OSC byte through the BEL / ESC-backslash terminator detection. */
+	private oscByteEnds(b: number): boolean {
+		if (this.oscEscPending) {
+			this.oscEscPending = false
+			return b === BACKSLASH
+		}
+		if (b === ESC) this.oscEscPending = true
+		return b === BEL
+	}
+
 	private endOsc(segs: Uint8Array[]): void {
 		const ps = this.oscOpcode()
 		// OSC 9;9;<path> = ConEmu/Windows-Terminal "set cwd". Report it (and keep it
@@ -222,6 +264,27 @@ export class TitleStripper {
 				const path = fileUriToPath(payload.slice("7;".length))
 				if (path) this.onCwd(path)
 			}
+		}
+		// OSC 133 = semantic prompt marks: A = prompt ready, C = a command is about to
+		// run. Report them and keep them in the stream (Windows Terminal uses them too).
+		if (ps === OSC_SEMANTIC_PROMPT && this.onMark) {
+			const m = /^133;([AC])(?:;|$)/.exec(this.oscPayload())
+			if (m) this.onMark(m[1] === "A" ? { kind: "prompt" } : { kind: "command-start" })
+		}
+		// OSC 633;E;<escaped command line> is private to ordo's integration scripts:
+		// report it, never forward it.
+		if (ps === OSC_COMMAND_LINE) {
+			const payload = this.oscPayload()
+			if (this.onMark && payload.startsWith("633;E;")) {
+				const text = payload.slice("633;E;".length)
+				const nonce = text.indexOf(";")
+				this.onMark({
+					kind: "command-line",
+					text: decodeOscText(nonce === -1 ? text : text.slice(0, nonce)),
+				})
+			}
+			this.reset()
+			return
 		}
 		if (ps !== 0 && ps !== 1 && ps !== 2) this.emitSeq(segs)
 		this.reset()
@@ -250,6 +313,7 @@ export class TitleStripper {
 		this.state = "normal"
 		this.seqLen = 0
 		this.oscEscPending = false
+		this.discarding = false
 	}
 }
 
@@ -327,7 +391,7 @@ export class CommandLineTracker {
 			this.chars.pop() // backspace / delete
 		} else if (code === 3 || code === 21) {
 			this.chars = [] // Ctrl-C / Ctrl-U cancel the line
-		} else if (code >= 32) {
+		} else if (code >= 32 && this.chars.length < COMMAND_LINE_MAX) {
 			this.chars.push(String.fromCharCode(code))
 		}
 		return null

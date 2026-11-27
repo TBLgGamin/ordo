@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { CommandLineTracker, TitleStripper } from "../src/daemon/vt"
+import { CommandLineTracker, decodeOscText, type ShellMark, TitleStripper } from "../src/daemon/vt"
 
 const enc = (s: string) => new TextEncoder().encode(s)
 const dec = (b: Uint8Array) => new TextDecoder().decode(b)
@@ -160,6 +160,76 @@ describe("TitleStripper cwd reporting", () => {
 	})
 })
 
+describe("TitleStripper shell-integration marks", () => {
+	const run = (chunks: string[]) => {
+		const marks: ShellMark[] = []
+		const s = new TitleStripper({ onMark: (m) => marks.push(m) })
+		const out = chunks.map((c) => dec(s.push(enc(c)))).join("")
+		return { marks, out }
+	}
+
+	test("reports command-line, command-start and prompt; 633 is dropped, 133 is kept", () => {
+		const { marks, out } = run([
+			"\x1b]633;E;echo hi\\x3b echo a\\x5cb\x07\x1b]133;C\x07out\x1b]133;A\x07",
+		])
+		expect(marks).toEqual([
+			{ kind: "command-line", text: "echo hi; echo a\\b" },
+			{ kind: "command-start" },
+			{ kind: "prompt" },
+		])
+		expect(out).toBe("\x1b]133;C\x07out\x1b]133;A\x07")
+	})
+
+	test("accepts parameters after the mark letter and ignores the other 133 marks", () => {
+		const { marks, out } = run([
+			"\x1b]133;A;cl=m\x07\x1b]133;B\x07\x1b]133;C;x\x07\x1b]133;D;0\x07",
+		])
+		expect(marks).toEqual([{ kind: "prompt" }, { kind: "command-start" }])
+		expect(out).toBe("\x1b]133;A;cl=m\x07\x1b]133;B\x07\x1b]133;C;x\x07\x1b]133;D;0\x07")
+	})
+
+	test("handles ST-terminated sequences split across chunks", () => {
+		const { marks, out } = run(["a\x1b]633;E;ls", " -la\x1b", "\\b"])
+		expect(marks).toEqual([{ kind: "command-line", text: "ls -la" }])
+		expect(out).toBe("ab")
+	})
+
+	test("drops the nonce after the command line", () => {
+		const { marks } = run(["\x1b]633;E;git status;abc123\x07"])
+		expect(marks).toEqual([{ kind: "command-line", text: "git status" }])
+	})
+
+	test("drops other 633 sequences without a mark", () => {
+		const { marks, out } = run(["x\x1b]633;A\x07y\x1b]633;P;Cwd=C:\\\x07z"])
+		expect(marks).toEqual([])
+		expect(out).toBe("xyz")
+	})
+
+	test("never forwards an oversize 633 and recovers for the text after it", () => {
+		const { marks, out } = run([`\x1b]633;E;${"a".repeat(9000)}`, `${"b".repeat(100)}\x07after`])
+		expect(marks).toEqual([])
+		expect(out).toBe("after")
+	})
+
+	test("works without an onMark callback", () => {
+		expect(strip("\x1b]633;E;ls\x07\x1b]133;A\x07x")).toBe("\x1b]133;A\x07x")
+	})
+})
+
+describe("decodeOscText", () => {
+	test("undoes the integration scripts' escaping", () => {
+		expect(decodeOscText("a\\x3bb")).toBe("a;b")
+		expect(decodeOscText("c\\\\d")).toBe("c\\d")
+		expect(decodeOscText("l1\\x0al2\\x1b[0m")).toBe("l1\nl2\x1b[0m")
+		expect(decodeOscText("\\x5cx3b")).toBe("\\x3b")
+	})
+
+	test("leaves text without escapes, and unknown escapes, alone", () => {
+		expect(decodeOscText("plain text")).toBe("plain text")
+		expect(decodeOscText("C:\\q")).toBe("C:\\q")
+	})
+})
+
 describe("CommandLineTracker", () => {
 	const feed = (t: CommandLineTracker, s: string) => t.feed(new TextEncoder().encode(s))
 
@@ -201,6 +271,12 @@ describe("CommandLineTracker", () => {
 	test("handles command and Enter in one chunk", () => {
 		const t = new CommandLineTracker()
 		expect(feed(t, "whoami\r")).toBe("whoami")
+	})
+
+	test("stops collecting past 4096 characters", () => {
+		const t = new CommandLineTracker()
+		feed(t, "x".repeat(5000))
+		expect(feed(t, "\r")).toBe("x".repeat(4096))
 	})
 })
 

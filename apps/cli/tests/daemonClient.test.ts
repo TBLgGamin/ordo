@@ -97,6 +97,70 @@ describe("request error mapping", () => {
 	})
 })
 
+/** A fake daemon: answers every request, pings with `version`, records ops and connections. */
+function fakeDaemon(version: number) {
+	const ops: Array<{ op: string; session?: string }> = []
+	let connections = 0
+	const listener = Bun.listen<{ dec: LineDecoder<{ id: number; op?: string; session?: string }> }>({
+		hostname: "127.0.0.1",
+		port: 0,
+		socket: {
+			open(sock) {
+				connections++
+				sock.data = { dec: new LineDecoder() }
+			},
+			data(sock, chunk) {
+				for (const msg of sock.data.dec.push(chunk)) {
+					if (!("op" in msg) || msg.op === undefined) continue
+					ops.push({ op: msg.op, session: msg.session })
+					const result = msg.op === "ping" ? { pid: process.pid, v: version } : undefined
+					sock.write(encode({ id: msg.id, ok: true, result }))
+					sock.flush()
+				}
+			},
+		},
+	})
+	mkdirSync(join(tmp, "ordo"), { recursive: true })
+	writeFileSync(
+		join(tmp, "ordo", "daemon.json"),
+		JSON.stringify({ port: listener.port, token: "t", pid: process.pid }),
+	)
+	return { ops, connections: () => connections, stop: () => listener.stop(true) }
+}
+
+describe("protocol mismatch", () => {
+	test("tryAttach leaves a daemon on another version running and reports it absent", async () => {
+		const daemon = fakeDaemon(PROTOCOL_VERSION + 1)
+		const dc = new DaemonClient()
+		try {
+			expect(await dc.tryAttach()).toBe(false)
+			// A shutdown would have been awaited (and so recorded) before tryAttach resolved.
+			expect(daemon.ops.map((o) => o.op)).toEqual(["ping"])
+		} finally {
+			dc.stop()
+			daemon.stop()
+		}
+	})
+})
+
+describe("ensure on a live connection", () => {
+	test("claims the new session over the same connection instead of opening another", async () => {
+		const daemon = fakeDaemon(PROTOCOL_VERSION)
+		const dc = new DaemonClient()
+		try {
+			await dc.ensure("alpha")
+			await dc.ensure("beta")
+			expect(daemon.connections()).toBe(1)
+			expect(daemon.ops.filter((o) => o.op === "claimSession")).toEqual([
+				{ op: "claimSession", session: "beta" },
+			])
+		} finally {
+			dc.stop()
+			daemon.stop()
+		}
+	})
+})
+
 describe("killSessionPanes", () => {
 	test("resolves without side effects when no daemon is running", async () => {
 		await killSessionPanes("ghost-session")

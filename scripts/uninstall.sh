@@ -61,6 +61,13 @@ remove_completion() {
 	[ "$removed" = "0" ] && info "no ordo completion block found"
 }
 
+remove_hooks() {
+	step "Removing agent hooks"
+	if have bun && [ -f "$INSTALL_DIR/apps/cli/src/index.ts" ]; then
+		bun run "$INSTALL_DIR/apps/cli/src/index.ts" __unhook >/dev/null 2>&1 && info "removed the Claude Code session hook"
+	fi
+}
+
 remove_app() {
 	step "Removing ordo application files"
 	if [ -d "$INSTALL_DIR" ]; then rm -rf "$INSTALL_DIR" && info "removed $INSTALL_DIR"; else info "no application directory to remove"; fi
@@ -76,6 +83,7 @@ printf '\n%s Uninstalling ordo.%s\n' "$PB" "$R"
 stop_daemon
 unregister_command
 remove_completion
+remove_hooks
 remove_app
 remove_data
 printf '\n%s ordo removed.%s\n' "$PB" "$R"

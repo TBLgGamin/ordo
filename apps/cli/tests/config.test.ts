@@ -43,8 +43,8 @@ describe("AGENT_PROGRAMS", () => {
 })
 
 describe("SCROLLBACK_LINES (default)", () => {
-	test("defaults to a positive integer", () => {
-		expect(SCROLLBACK_LINES).toBe(1000)
+	test("defaults to 2000 lines, enough for readPane's 2000-line maximum", () => {
+		expect(SCROLLBACK_LINES).toBe(2000)
 	})
 })
 

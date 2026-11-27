@@ -1,9 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { describe, expect, test } from "bun:test"
 import { cleanCaptureLines, gatherActivity, stripPromptPrefix } from "../src/app/title"
-import { scrollbackDir, scrollbackPath } from "../src/core/session"
 
 describe("stripPromptPrefix", () => {
 	test("strips PowerShell prompts", () => {
@@ -79,29 +75,14 @@ describe("cleanCaptureLines", () => {
 })
 
 describe("gatherActivity", () => {
-	let tmp: string
-	let prevDataDir: string | undefined
-	beforeAll(() => {
-		prevDataDir = process.env.ORDO_DATA_DIR
-		tmp = mkdtempSync(join(tmpdir(), "ordo-title-"))
-		process.env.ORDO_DATA_DIR = join(tmp, "ordo")
-	})
-	afterAll(() => {
-		if (prevDataDir === undefined) delete process.env.ORDO_DATA_DIR
-		else process.env.ORDO_DATA_DIR = prevDataDir
-		rmSync(tmp, { recursive: true, force: true })
-	})
-	const capture = (pane: string, text: string) => {
-		mkdirSync(scrollbackDir("legate"), { recursive: true })
-		writeFileSync(scrollbackPath("legate", pane), text)
-	}
-
 	test("a chatty pane cannot push quieter panes out of the prompt", () => {
-		capture("scout", "git status\nnothing to commit")
 		const noisy = Array.from({ length: 200 }, (_, i) => `build step ${i} ${"x".repeat(300)}`)
-		capture("forge", noisy.join("\n"))
-		capture("relay", "bun test\n366 pass, 0 fail")
-		const prompt = gatherActivity("legate", ["scout", "forge", "relay"]) ?? ""
+		const prompt =
+			gatherActivity([
+				{ id: "scout", text: "git status\nnothing to commit" },
+				{ id: "forge", text: noisy.join("\n") },
+				{ id: "relay", text: "bun test\n366 pass, 0 fail" },
+			]) ?? ""
 		expect(prompt.length).toBeLessThanOrEqual(32_000)
 		expect(prompt).toContain("scout:\ngit status\nnothing to commit")
 		expect(prompt).toContain("relay:\nbun test\n366 pass, 0 fail")
@@ -110,7 +91,18 @@ describe("gatherActivity", () => {
 		expect(prompt).not.toContain("build step 0 ")
 	})
 
+	test("cleans each pane's screen text: prompts stripped, restore banner dropped", () => {
+		const text = [
+			"PS C:\\repo> git status",
+			"nothing to commit",
+			"──────── restored ────────",
+			"PS C:\\repo>",
+		].join("\n")
+		expect(gatherActivity([{ id: "scout", text }])).toBe("scout:\ngit status\nnothing to commit")
+	})
+
 	test("returns null when no pane has activity", () => {
-		expect(gatherActivity("legate", ["nobody"])).toBeNull()
+		expect(gatherActivity([{ id: "nobody", text: "" }])).toBeNull()
+		expect(gatherActivity([])).toBeNull()
 	})
 })

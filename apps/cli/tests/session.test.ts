@@ -10,9 +10,9 @@ import {
 	type SessionState,
 	saveSession,
 	scrollbackDir,
-	scrollbackPath,
 	sessionExists,
 	sessionsDir,
+	snapshotPath,
 } from "../src/core/session"
 
 // paths.ts honors ORDO_DATA_DIR above all per-OS logic, so point it at a temp dir
@@ -90,8 +90,8 @@ describe("listing & existence", () => {
 describe("delete", () => {
 	test("removes the session file and its scrollback dir", () => {
 		saveSession(sample("triarius"))
-		// Drop a fake scrollback capture alongside it.
-		const cap = scrollbackPath("triarius", "optio")
+		// Drop a fake pane snapshot alongside it.
+		const cap = snapshotPath("triarius", "optio")
 		mkdirSync(scrollbackDir("triarius"), { recursive: true })
 		writeFileSync(cap, "raw-bytes")
 		expect(existsSync(cap)).toBe(true)

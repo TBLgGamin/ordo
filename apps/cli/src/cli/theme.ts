@@ -1,9 +1,6 @@
 import { parseHex } from "../core/colors"
 import { SELECT_BORDER_COLOR } from "../core/config"
 
-/** The one UI accent — the user's light purple. The only ink that isn't a pane color. */
-export const PURPLE = SELECT_BORDER_COLOR
-
 function toHex(r: number, g: number, b: number): string {
 	const h = (n: number) =>
 		Math.max(0, Math.min(255, Math.round(n)))
@@ -21,14 +18,32 @@ export function mixHex(a: string, b: string, t: number): string {
 	return toHex(ca.r + (cb.r - ca.r) * k, ca.g + (cb.g - ca.g) * k, ca.b + (cb.b - ca.b) * k)
 }
 
-// Every non-pane color below is derived from the single accent, so overriding
-// ORDO_SELECT_COLOR restyles the whole command center consistently.
-
-/** Near-black terminal background with a cast of the accent. */
-export const BG = mixHex(PURPLE, "#000000", 0.95)
-
-/** Scrollbar track / subtle fill — a shade above the background. */
-export const TRACK_BG = mixHex(PURPLE, "#000000", 0.87)
+/** The one UI accent: lavender, overridable via ORDO_SELECT_COLOR. The only ink that isn't neutral or a pane color. */
+export const ACCENT = SELECT_BORDER_COLOR
 
 /** Brighter accent for momentary emphasis (flashes, the light sweeps). */
-export const PURPLE_BRIGHT = mixHex(PURPLE, "#ffffff", 0.45)
+export const ACCENT_BRIGHT = mixHex(ACCENT, "#ffffff", 0.45)
+
+/** Terminal background: near-black, neutral. */
+export const BG = "#0a0a0a"
+
+/** Flat panel fill (sidebar, cards), one step above the background. */
+export const SURFACE = "#171717"
+
+/** Selected / raised fill and scrollbar tracks. */
+export const SURFACE_HI = "#262626"
+
+/** Primary ink. */
+export const FG = "#fafafa"
+
+/** Secondary ink. */
+export const FG_MUTED = "#a1a1a1"
+
+/** Tertiary ink: timestamps, ids, hints. */
+export const FG_DIM = "#6b6b6b"
+
+/** Warnings. */
+export const WARN = "#fbbf24"
+
+/** Errors and destructive actions. */
+export const DANGER = "#f87171"

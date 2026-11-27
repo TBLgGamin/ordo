@@ -7,6 +7,7 @@
  * process, so closing/reopening reattaches to the same live shell.
  */
 
+import { existsSync } from "node:fs"
 import type { PaneSeed } from "../cli/launch"
 import { ensureAgentIntegrations } from "../core/agentSetup"
 import { paletteColor } from "../core/colors"
@@ -17,19 +18,22 @@ import {
 	CENTER_W_FRAC,
 	CLIENT_PATH,
 	COLOR_MODE,
+	RESTORE_PROGRAMS,
 	TILE_GAP,
 } from "../core/config"
 import type { ControlEvent } from "../core/daemonProtocol"
 import { errMessage } from "../core/errors"
 import { pickUniqueName } from "../core/names"
+import { relaunchCommand } from "../core/relaunch"
 import {
 	deleteSession,
 	listSessionNames,
 	loadSession,
+	type SatelliteState,
 	type SessionState,
 	saveSession,
 } from "../core/session"
-import { DaemonClient } from "../daemon/daemonClient"
+import { type CreatePaneResult, DaemonClient } from "../daemon/daemonClient"
 import {
 	type Direction,
 	listTerminalWindows,
@@ -39,6 +43,8 @@ import {
 	type WindowInfo,
 	wmCaps,
 } from "../platform"
+import type { AgentActivity } from "./activity"
+import { ActivityTracker } from "./activityTracker"
 import { LayoutManager } from "./layout"
 import { reconnectDecision } from "./reconnect"
 import { gatherActivity } from "./title"
@@ -48,8 +54,8 @@ import { type ManagedPane, type OrchestratorEvent, runPool, satelliteTitle, slee
 const TEARDOWN_POLL_INTERVAL_MS = 100
 const TEARDOWN_POLL_ATTEMPTS = 5
 const WINDOW_FIND_TIMEOUT_MS = 5000
-const WINDOW_POLL_STEP_MS = 50
-const WINDOW_POLL_MAX_MS = 250
+const WINDOW_POLL_STEP_MS = 25
+const WINDOW_POLL_MAX_MS = 100
 const WINDOW_ENUM_TTL_MS = 40
 const RESTORE_CONCURRENCY = 3
 const SPAWN_COLS = 80
@@ -57,6 +63,11 @@ const SPAWN_ROWS = 24
 
 export class Orchestrator {
 	private readonly daemon = new DaemonClient()
+	private readonly activity = new ActivityTracker({
+		panes: () => this.paneList,
+		readScreen: (id) => this.daemon.readPane(this.sessionId, id, 40).then((r) => r.text),
+		emit: (pane, activity) => this.emit({ type: "activity", pane, activity }),
+	})
 	private readonly layout = new LayoutManager()
 	private readonly panes = new Map<string, ManagedPane>()
 	private readonly listeners = new Set<(e: OrchestratorEvent) => void>()
@@ -78,9 +89,11 @@ export class Orchestrator {
 	private persistTimer?: ReturnType<typeof setInterval>
 	private winEnumAt = 0
 	private winEnumCache: WindowInfo[] = []
+	/** Last layout-watcher failure we logged, so a persistent one is reported once. */
+	private lastWatchError?: string
 	/** Debounced auto title (re)generation driven by pane activity. */
 	private readonly titler = new SessionTitler(
-		() => (this.sessionId ? gatherActivity(this.sessionId, [...this.panes.keys()]) : null),
+		() => this.gatherPaneActivity(),
 		(title) => {
 			if (this.manualTitle || title === this.sessionTitle) return
 			this.sessionTitle = title
@@ -89,6 +102,23 @@ export class Orchestrator {
 			this.log(`titled session → "${title}"`)
 		},
 	)
+
+	/** Each pane's current screen text, read from the daemon, boiled down into title input. */
+	private async gatherPaneActivity(): Promise<string | null> {
+		const session = this.sessionId
+		if (!session) return null
+		const texts = await Promise.all(
+			[...this.panes.keys()].map(async (id) => ({
+				id,
+				text: await this.daemon.readPane(session, id, 200).then(
+					(r) => r.text,
+					() => "",
+				),
+			})),
+		)
+		// The session may have been closed or switched while the daemon was read.
+		return this.sessionId === session ? gatherActivity(texts) : null
+	}
 
 	/** Rename the current session by hand; the auto-titler stops overriding it. */
 	renameSession(title: string): void {
@@ -160,6 +190,12 @@ export class Orchestrator {
 	async start(): Promise<void> {
 		this.daemon.on((e) => this.onDaemonEvent(e))
 		this.daemon.onConnection((up) => void this.onDaemonConnection(up))
+		this.layout.onError = (e) => {
+			const message = errMessage(e)
+			if (message === this.lastWatchError) return
+			this.lastWatchError = message
+			this.log(`layout watcher: ${message}`, "error")
+		}
 		// Capture the center FIRST (while our WT window is foreground), before any
 		// daemon spawn can momentarily affect window focus. Sizing is deliberately
 		// left to the session path: a NEW session/launcher centers to the default
@@ -196,6 +232,12 @@ export class Orchestrator {
 		}
 	}
 
+	/** Move the command window to its saved rect, or to the default size when none was saved. */
+	private placeCenter(center: Rect): void {
+		if (center.w > 0 && center.h > 0) this.layout.setCenterRect(center)
+		else this.sizeCenter()
+	}
+
 	/** Whether a session has been started in this window yet. */
 	get hasSession(): boolean {
 		return this.sessionId !== ""
@@ -206,19 +248,99 @@ export class Orchestrator {
 		return [...this.panes.values()]
 	}
 
+	/** Latest derived activity of a pane (undefined until the tracker has seen it). */
+	activityOf(id: string): AgentActivity | undefined {
+		return this.activity.get(id)
+	}
+
+	/** Push the daemon's stored `set_status` entries for this session's panes as status events. */
+	private async hydrateStatus(): Promise<void> {
+		const session = this.sessionId
+		try {
+			const { entries } = await this.daemon.getStatus(session)
+			if (session !== this.sessionId) return
+			for (const entry of entries) {
+				const pane = this.panes.get(entry.pane)
+				if (!pane) continue
+				this.emit({
+					type: "status",
+					pane: entry.pane,
+					status: entry.status,
+					task: entry.task,
+					color: pane.color,
+				})
+			}
+		} catch {}
+	}
+
+	/** End one pane's shell. The daemon's `paneExited` event removes it from the session. */
+	async killPane(id: string): Promise<void> {
+		if (!this.panes.has(id)) {
+			this.log(`no pane "${id}"`, "warn")
+			return
+		}
+		try {
+			await this.daemon.killPane(this.sessionId, id)
+			this.log(`dismissed "${id}"`)
+		} catch (err) {
+			this.log(`dismiss "${id}" failed: ${errMessage(err)}`, "error")
+		}
+	}
+
+	/** Type a prompt into one pane's CLI as the user, and submit it. */
+	async promptPane(id: string, text: string): Promise<void> {
+		if (!this.panes.has(id)) {
+			this.log(`no pane "${id}"`, "warn")
+			return
+		}
+		try {
+			await this.daemon.sendMessage(this.sessionId, id, { from: "user", text })
+			this.log(`prompted "${id}"`)
+		} catch (err) {
+			this.log(`prompt "${id}" failed: ${errMessage(err)}`, "error")
+		}
+	}
+
+	/** Send Ctrl+C to one pane. */
+	async interruptPane(id: string): Promise<void> {
+		if (!this.panes.has(id)) {
+			this.log(`no pane "${id}"`, "warn")
+			return
+		}
+		try {
+			await this.daemon.interrupt(this.sessionId, id)
+			this.log(`interrupted "${id}"`)
+		} catch (err) {
+			this.log(`interrupt "${id}" failed: ${errMessage(err)}`, "error")
+		}
+	}
+
+	/** Bring one pane's window to the foreground. */
+	focusPane(id: string): void {
+		if (!this.panes.has(id)) {
+			this.log(`no pane "${id}"`, "warn")
+			return
+		}
+		this.layout.focus(id)
+	}
+
 	/** Connect to (or start) the daemon for the current session, and begin persisting. */
-	private async beginSession(): Promise<void> {
+	private async beginSession(): Promise<boolean> {
 		this.layout.watch() // follow the center if the user drags/moves it
 		this.persistTimer = setInterval(() => {
-			if (this.layout.consumeDirty()) this.persistNow()
+			if (this.persistFailed || this.layout.consumeDirty()) this.persistNow()
 		}, 2000)
 		this.persist()
 		this.emit({ type: "panes-changed" })
 		try {
 			await this.daemon.ensure(this.sessionId)
 			this.log("session daemon ready")
+			this.activity.start()
+			await this.hydrateStatus()
+			return true
 		} catch (err) {
 			this.log(`daemon failed to start: ${errMessage(err)}`, "error")
+			return false
 		}
 	}
 
@@ -257,7 +379,10 @@ export class Orchestrator {
 		this.sessionTitle = undefined
 		this.manualTitle = false
 		this.log(`new session: ${this.sessionId}`)
-		await this.beginSession()
+		if (!(await this.beginSession())) {
+			this.closeSession({ save: false })
+			return
+		}
 		await this.addPaneCore({ cwd: seed?.cwd, name: seed?.name, launch: seed?.agent })
 	}
 
@@ -282,13 +407,16 @@ export class Orchestrator {
 		this.manualTitle = state.manualTitle ?? false
 		this.pendingRestore = state
 		this.restoring = true
-		this.layout.setCenterRect(state.center)
+		this.placeCenter(state.center)
 		// Re-fold into the saved snap region (if any) BEFORE spawning panes, so they
 		// tile into the folded bounds. setCenterRect already placed the folded center.
 		if (state.snap) this.layout.restoreSnap(state.snap)
 		this.log(`opening "${state.id}": ${state.satellites.length} panes`)
 		try {
-			await this.beginSession()
+			if (!(await this.beginSession())) {
+				this.closeSession({ save: false })
+				return
+			}
 			await this.applyRestore()
 		} finally {
 			this.restoring = false
@@ -313,15 +441,25 @@ export class Orchestrator {
 		})
 	}
 
-	closeSession(): void {
+	/** `save: false` leaves the session file as it is (nothing real was started). */
+	closeSession(opts: { save?: boolean } = {}): void {
 		if (!this.hasSession) return
 		const id = this.sessionId
 		if (this.persistTimer) {
 			clearInterval(this.persistTimer)
 			this.persistTimer = undefined
 		}
+		this.activity.stop()
 		this.titler.reset()
-		this.persistNow() // final save before detaching
+		if (opts.save === false) {
+			if (this.persistDebounce) {
+				clearTimeout(this.persistDebounce)
+				this.persistDebounce = undefined
+			}
+		} else {
+			this.persistNow() // final save before detaching
+		}
+		this.unrestored = []
 		void this.daemon.detachSession(id).catch(() => {})
 		// Reset back to a clean launcher.
 		this.layout.unwatch()
@@ -347,8 +485,8 @@ export class Orchestrator {
 
 	private async deleteSavedSessionCore(id: string): Promise<boolean> {
 		if (id === this.sessionId) {
-			// Kill the panes first and WAIT: that ends the shells and releases the
-			// daemon's capture-file handles so the scrollback can actually be deleted.
+			// Kill the panes first and WAIT: that ends the shells and stops the daemon
+			// writing their snapshots so the scrollback directory can actually be deleted.
 			await Promise.allSettled(
 				[...this.panes.keys()].map((paneId) => this.daemon.killPane(this.sessionId, paneId)),
 			)
@@ -365,36 +503,65 @@ export class Orchestrator {
 		const state = this.pendingRestore
 		if (!state) return
 		this.pendingRestore = undefined
-		const tasks = state.satellites.map((s) => async () => {
-			await this.spawnSatellite({
-				id: s.id,
-				direction: s.direction,
+		// Start every shell first: shells, snapshot seeds and agent resumes warm up in
+		// the daemon while the windows below open a few at a time.
+		const tasks = state.satellites.map((s) => {
+			const cwd = s.cwd ?? process.cwd()
+			// A Claude session that never got a message has no transcript to resume, and
+			// --continue would open another pane's conversation instead.
+			const transcript = s.agentSession?.transcript
+			const relaunch = relaunchCommand(
+				{
+					running: s.running,
+					foreground: s.foreground,
+					agentSession: s.agentSession,
+					fresh: transcript !== undefined && !existsSync(transcript),
+				},
+				RESTORE_PROGRAMS,
+			)
+			const created = this.daemon.createPane(this.sessionId, s.id, {
+				cwd,
 				color: s.color,
-				cwd: s.cwd,
-				// User-positioned panes return to their exact anchor. Untouched panes
-				// remain members of their automatic directional zone.
-				rect: s.anchored ? s.rect : undefined,
-				relaunch: s.foreground, // cold restore: re-open the program that was running
+				relaunch,
+				restore: true,
 			})
-			const pane = this.panes.get(s.id) // carry saved metadata forward (daemon will refresh)
-			if (pane) {
-				pane.lastCommand = s.lastCommand
-				pane.foreground = s.foreground
+			void created.catch(() => {}) // the failure surfaces where spawnSatellite awaits it
+			return async () => {
+				await this.spawnSatellite({
+					id: s.id,
+					direction: s.direction,
+					color: s.color,
+					cwd,
+					// User-positioned panes return to their exact anchor (a minimised or closed
+					// window saved no usable rect). Untouched panes remain members of their
+					// automatic directional zone.
+					rect: s.anchored && s.rect.w > 0 && s.rect.h > 0 ? s.rect : undefined,
+					restore: true,
+					created,
+				})
+				const pane = this.panes.get(s.id) // carry saved metadata forward (daemon will refresh)
+				if (pane) {
+					pane.lastCommand = s.lastCommand
+					pane.foreground = s.foreground
+					pane.running = s.running
+					pane.agentSession = s.agentSession
+				}
 			}
 		})
 		const results = await runPool(RESTORE_CONCURRENCY, tasks)
 		results.forEach((r, i) => {
 			if (r.status === "rejected") {
-				this.log(
-					`restore failed for "${state.satellites[i]?.id}": ${errMessage(r.reason)}`,
-					"error",
-				)
+				const failed = state.satellites[i]
+				this.log(`restore failed for "${failed?.id}": ${errMessage(r.reason)}`, "error")
+				if (failed) this.unrestored.push(failed)
 			}
 		})
 		// Re-assert the exact center rect (in case WT nudged it during launch), then
 		// re-tile every zone cleanly against it so nothing overlaps even if the center
-		// drifted while the panes were spawning.
-		this.layout.setCenterRect(state.center)
+		// drifted while the panes were spawning. Panes take their saved slots, not the
+		// order their windows happened to appear in.
+		this.placeCenter(state.center)
+		this.layout.reorder(state.satellites.map((s) => s.id))
 		this.layout.relayout()
 		// Continue the color palette + direction cycle past the restored panes so
 		// new ones (via `addPane`) get fresh colors and the next zone in turn.
@@ -408,6 +575,10 @@ export class Orchestrator {
 
 	private persistDebounce?: ReturnType<typeof setTimeout>
 	private lastPersistJson?: string
+	/** The last save failed: the persist timer keeps retrying until one succeeds. */
+	private persistFailed = false
+	/** Saved panes whose restore failed this time; kept in the file so they aren't erased. */
+	private unrestored: SatelliteState[] = []
 
 	/** Schedule a coalesced, trailing save (many rapid events → one write). */
 	private persist(): void {
@@ -431,7 +602,7 @@ export class Orchestrator {
 		if (!this.sessionId) return
 		try {
 			const snap = this.layout.snapshot()
-			const satellites = snap.sats.map((s) => {
+			const satellites: SatelliteState[] = snap.sats.map((s) => {
 				const p = this.panes.get(s.id)
 				return {
 					id: s.id,
@@ -440,10 +611,15 @@ export class Orchestrator {
 					cwd: p?.cwd,
 					lastCommand: p?.lastCommand,
 					foreground: p?.foreground,
+					running: p?.running,
+					agentSession: p?.agentSession,
 					rect: s.rect,
 					anchored: s.anchored || undefined,
 				}
 			})
+			// A pane whose restore failed keeps its saved entry, so a transient failure
+			// (a window that never appeared) can't erase it from the session for good.
+			satellites.push(...this.unrestored.filter((u) => !this.panes.has(u.id)))
 			const comparable = JSON.stringify({
 				id: this.sessionId,
 				title: this.sessionTitle,
@@ -452,8 +628,10 @@ export class Orchestrator {
 				satellites,
 				snap: snap.snap,
 			})
-			if (comparable === this.lastPersistJson) return
-			this.lastPersistJson = comparable
+			if (comparable === this.lastPersistJson) {
+				this.persistFailed = false // what's on disk already matches
+				return
+			}
 			saveSession({
 				id: this.sessionId,
 				title: this.sessionTitle,
@@ -463,8 +641,12 @@ export class Orchestrator {
 				satellites,
 				snap: snap.snap,
 			})
-		} catch {
-			// best-effort; never let persistence crash the app
+			this.lastPersistJson = comparable
+			this.persistFailed = false
+		} catch (err) {
+			// Best-effort (never crash the app), but say so once and keep retrying.
+			if (!this.persistFailed) this.log(`could not save session: ${errMessage(err)}`, "error")
+			this.persistFailed = true
 		}
 	}
 
@@ -517,8 +699,11 @@ export class Orchestrator {
 				if (s.cwd !== undefined) pane.cwd = s.cwd
 				if (s.lastCommand !== undefined) pane.lastCommand = s.lastCommand
 				pane.foreground = s.foreground
+				pane.running = s.running
+				pane.agentSession = s.agentSession
 			}
 			this.emit({ type: "panes-changed" })
+			await this.hydrateStatus()
 		} catch (err) {
 			this.log(`resync failed: ${errMessage(err)}`, "error")
 		}
@@ -593,6 +778,17 @@ export class Orchestrator {
 		}
 		if (pane.foreground !== s.foreground) {
 			pane.foreground = s.foreground
+			changed = true
+		}
+		if (pane.running !== s.running) {
+			pane.running = s.running
+			changed = true
+		}
+		if (
+			pane.agentSession?.agent !== s.agentSession?.agent ||
+			pane.agentSession?.id !== s.agentSession?.id
+		) {
+			pane.agentSession = s.agentSession
 			changed = true
 		}
 		if (changed) {
@@ -695,11 +891,14 @@ export class Orchestrator {
 		cwd?: string
 		/** Exact rect to restore to (skips auto-tiling). */
 		rect?: Rect
-		/** Whitelisted program to re-launch on a cold restore (daemon-side). */
-		relaunch?: string
 		launch?: string
+		/** Session restore: seed the shell from its saved snapshot and tile without animating. */
+		restore?: boolean
+		/** A createPane already in flight (restore starts every shell before any window opens). */
+		created?: Promise<CreatePaneResult>
 	}): Promise<void> {
 		const { id, direction } = spec
+		const session = this.sessionId
 		const useTab = COLOR_MODE !== "off" && (COLOR_MODE === "tab" || COLOR_MODE === "both")
 		const cwd = spec.cwd ?? process.cwd()
 		this.panes.set(id, {
@@ -714,13 +913,16 @@ export class Orchestrator {
 		this.emit({ type: "panes-changed" })
 		try {
 			// Daemon hosts the shell: warm-reuse if it's still alive, else (re)create
-			// it — cold-restoring from the capture + cwd when the daemon was restarted.
-			const res = await this.daemon.createPane(this.sessionId, id, {
-				cwd,
-				color: spec.color,
-				relaunch: spec.relaunch,
-				launch: spec.launch,
-			})
+			// it — cold-restoring from its saved snapshot when the daemon was restarted.
+			const created =
+				spec.created ??
+				this.daemon.createPane(session, id, {
+					cwd,
+					color: spec.color,
+					launch: spec.launch,
+					restore: spec.restore,
+				})
+			const res = await created
 			this.log(
 				`pane "${id}" ${res.warm ? "reattached (warm)" : res.cold ? "cold-restored" : "created"}`,
 			)
@@ -767,7 +969,7 @@ export class Orchestrator {
 				this.layout.addRestored(id, handle, direction, spec.rect)
 				this.log(`restored ${direction} window "${id}"`)
 			} else {
-				this.layout.add(id, handle, direction)
+				this.layout.add(id, handle, direction, spec.restore === true)
 				this.log(`spawned ${direction} window "${id}" → tiled`)
 			}
 			this.persist()
@@ -775,6 +977,9 @@ export class Orchestrator {
 			this.panes.delete(id)
 			this.emit({ type: "panes-changed" })
 			this.log(`failed to spawn window: ${errMessage(err)}`, "error")
+			// A fresh pane that never got a window would leak its shell. A restored one
+			// stays alive in the daemon for the next attempt to reattach.
+			if (!spec.restore) void this.daemon.killPane(session, id).catch(() => {})
 			throw err
 		}
 	}
@@ -793,6 +998,7 @@ export class Orchestrator {
 	stop(): void {
 		if (this.stopped) return
 		this.stopped = true
+		this.activity.stop()
 		if (this.persistTimer) clearInterval(this.persistTimer)
 		this.titler.stopTimer()
 		this.persistNow()
@@ -810,6 +1016,7 @@ export class Orchestrator {
 	async shutdown(): Promise<void> {
 		if (this.stopped) return
 		this.stopped = true
+		this.activity.stop()
 		if (this.persistTimer) clearInterval(this.persistTimer)
 		this.persistNow()
 		this.layout.unwatch()

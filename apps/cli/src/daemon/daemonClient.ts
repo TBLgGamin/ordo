@@ -37,9 +37,38 @@ export const SPAWN_CLIENT_TIMEOUT_MS = 25000
 
 const DAEMON_UNREACHABLE_HINT = "open an ordo window (run `ordo`) to start it, then retry."
 
+/** Poll steps while a freshly spawned daemon comes up: quick first, then every 200 ms. */
+const DAEMON_POLL_STEPS_MS = [25, 50, 100, 150]
+const DAEMON_POLL_MS = 200
+const DAEMON_START_TIMEOUT_MS = 8000
+
+/** Waits between attempts to re-attach after an established link drops. */
+const RECONNECT_DELAYS_MS = [100, 250, 500, 1000, 2000]
+
+/** Whether the daemon named in daemon.json still has a live process. */
+function daemonProcessAlive(): boolean {
+	const info = readDaemonInfo()
+	if (!info) return false
+	try {
+		process.kill(info.pid, 0)
+		return true
+	} catch {
+		return false
+	}
+}
+
 /** Omit that distributes over a union (so each variant keeps its own shape). */
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never
 type RequestBody = DistributiveOmit<ControlRequest, "id">
+
+/** The daemon's answer to `createPane`: whether it reused a live shell or seeded a fresh one. */
+export interface CreatePaneResult {
+	/** A shell for this pane was already running and was reattached. */
+	warm: boolean
+	/** The shell was seeded from the pane's saved snapshot (cold restore). */
+	cold?: boolean
+	state: PaneState
+}
 
 export class DaemonClient {
 	private sock?: Socket<undefined>
@@ -56,6 +85,8 @@ export class DaemonClient {
 	private closedByUser = false
 	private reconnecting = false
 	private daemonPid?: number
+	/** Sockets dropped on purpose: whatever they still deliver must not touch the live link. */
+	private readonly abandoned = new WeakSet<object>()
 
 	get connectedPid(): number | undefined {
 		return this.daemonPid
@@ -87,34 +118,49 @@ export class DaemonClient {
 
 	/** Attempt to attach to a running daemon without ever spawning one. */
 	tryAttach(opts: { connectTimeoutMs?: number } = {}): Promise<boolean> {
-		return this.tryConnect(opts.connectTimeoutMs)
+		return this.tryConnect(opts.connectTimeoutMs, false)
 	}
 
 	/**
 	 * Ensure a daemon is running and we're connected to it. `session` is the one
 	 * this orchestrator owns; the daemon closes its client windows if we disconnect.
+	 * Only the command center replaces a daemon running another protocol version.
 	 */
 	async ensure(session?: string): Promise<void> {
 		this.ownedSession = session
-		if (await this.tryConnect()) return
-		if (!this.acquireSpawnLock()) {
-			for (let i = 0; i < 40; i++) {
-				await sleep(200)
-				if (await this.tryConnect()) return
+		// One control connection per command center: when already linked, re-point it
+		// at this session. Opening another would leave the old one open and deliver
+		// every daemon event once per connection.
+		if (this.connected) {
+			try {
+				await this.request({ op: "claimSession", session }, 1500)
+				return
+			} catch {
+				this.abandonSocket()
 			}
-			throw new Error("session daemon did not start")
+		}
+		if (await this.tryConnect(undefined, true)) return
+		if (!this.acquireSpawnLock()) {
+			await this.waitForDaemon()
+			return
 		}
 		try {
-			if (await this.tryConnect()) return
+			if (await this.tryConnect(undefined, true)) return
 			await this.spawnDaemon()
-			for (let i = 0; i < 40; i++) {
-				await sleep(200)
-				if (await this.tryConnect()) return
-			}
-			throw new Error("session daemon did not start")
+			await this.waitForDaemon()
 		} finally {
 			this.releaseSpawnLock()
 		}
+	}
+
+	/** Poll until the daemon answers: 25/50/100/150 ms, then every 200 ms, up to 8 s overall. */
+	private async waitForDaemon(): Promise<void> {
+		const deadline = performance.now() + DAEMON_START_TIMEOUT_MS
+		for (let i = 0; performance.now() < deadline; i++) {
+			await sleep(DAEMON_POLL_STEPS_MS[i] ?? DAEMON_POLL_MS)
+			if (await this.tryConnect(undefined, true)) return
+		}
+		throw new Error("session daemon did not start")
 	}
 
 	private lockPath?: string
@@ -129,7 +175,24 @@ export class DaemonClient {
 		this.lockPath = undefined
 	}
 
-	private async tryConnect(connectTimeoutMs?: number): Promise<boolean> {
+	/** Drop the current control socket on purpose; anything it still delivers is ignored. */
+	private abandonSocket(): void {
+		const sock = this.sock
+		this.sock = undefined
+		this.connected = false
+		if (!sock) return
+		this.abandoned.add(sock)
+		try {
+			sock.end()
+		} catch {}
+	}
+
+	/**
+	 * Connect + ping. A daemon on another protocol version is shut down only when
+	 * `replaceMismatched` (the command center, which owns the sessions); every other
+	 * client (send, MCP, completion, hooks) just reports it as unreachable.
+	 */
+	private async tryConnect(connectTimeoutMs?: number, replaceMismatched = false): Promise<boolean> {
 		const info = readDaemonInfo()
 		if (!info) return false
 		try {
@@ -137,23 +200,18 @@ export class DaemonClient {
 			const res = await this.request<{ pid: number; v?: number }>({ op: "ping" }, 1500)
 			this.daemonPid = res.pid
 			if (res.v !== undefined && res.v !== PROTOCOL_VERSION) {
-				try {
-					await this.request({ op: "shutdown" }, 1000)
-				} catch {}
-				this.connected = false
-				try {
-					this.sock?.end()
-				} catch {}
-				this.sock = undefined
+				if (replaceMismatched) {
+					try {
+						await this.request({ op: "shutdown" }, 1000)
+					} catch {}
+				}
+				this.abandonSocket()
 				return false
 			}
 			this.connected = true
 			return true
 		} catch {
-			try {
-				this.sock?.end()
-			} catch {}
-			this.sock = undefined
+			this.abandonSocket()
 			return false
 		}
 	}
@@ -186,6 +244,14 @@ export class DaemonClient {
 				port: info.port,
 				socket: {
 					open: (sock) => {
+						if (settled) {
+							// This attempt already timed out: never adopt its late connection.
+							this.abandoned.add(sock)
+							try {
+								sock.end()
+							} catch {}
+							return
+						}
 						this.sock = sock
 						const hello: ControlHello = {
 							kind: "control",
@@ -196,9 +262,15 @@ export class DaemonClient {
 						sock.flush()
 						succeed()
 					},
-					data: (_sock, chunk) => this.onData(chunk),
-					close: () => this.onDisconnect(),
-					error: () => this.onDisconnect(),
+					data: (s, chunk) => {
+						if (!this.abandoned.has(s)) this.onData(chunk)
+					},
+					close: (s) => {
+						if (!this.abandoned.has(s)) this.onDisconnect()
+					},
+					error: (s) => {
+						if (!this.abandoned.has(s)) this.onDisconnect()
+					},
 					connectError: (_s, e) => fail(e),
 				},
 			}).catch(fail)
@@ -251,21 +323,28 @@ export class DaemonClient {
 		if (this.reconnecting) return
 		this.reconnecting = true
 		try {
-			for (let i = 0; i < 5; i++) {
+			// First try to re-attach to the same daemon. Once its process is gone there
+			// is nothing to wait for: fall through to starting a replacement, whose
+			// panes the orchestrator then restores cold from their snapshots.
+			for (const delay of RECONNECT_DELAYS_MS) {
 				if (this.closedByUser) return
-				await sleep(Math.min(500 * 2 ** i, 4000))
+				await sleep(delay)
 				if (this.closedByUser) return
-				// Reconnect must never spawn a fresh (empty) daemon: if the daemon that
-				// held our shells is gone, a new one cannot bring them back. Only re-attach
-				// to the same still-running daemon; otherwise report the link as lost.
 				try {
-					if (await this.tryConnect()) {
+					if (await this.tryConnect(undefined, true)) {
 						this.notifyConnection(true)
 						return
 					}
 				} catch {}
+				if (!daemonProcessAlive()) break
 			}
-			this.notifyConnection(false)
+			if (this.closedByUser) return
+			try {
+				await this.ensure(this.ownedSession)
+				this.notifyConnection(true)
+			} catch {
+				this.notifyConnection(false)
+			}
 		} finally {
 			this.reconnecting = false
 		}
@@ -304,14 +383,20 @@ export class DaemonClient {
 	}
 
 	private async spawnDaemon(): Promise<void> {
-		await spawnDetachedDaemon(BUN_EXE, DAEMON_PATH)
+		await spawnDetachedDaemon(BUN_EXE, DAEMON_PATH, ordoDir())
 	}
 
 	createPane(
 		session: string,
 		pane: string,
-		opts: { cwd?: string; color?: string; relaunch?: string; launch?: string } = {},
-	): Promise<{ warm: boolean; cold?: boolean; state: PaneState }> {
+		opts: {
+			cwd?: string
+			color?: string
+			relaunch?: string
+			launch?: string
+			restore?: boolean
+		} = {},
+	): Promise<CreatePaneResult> {
 		return this.request({
 			op: "createPane",
 			session,
@@ -320,6 +405,7 @@ export class DaemonClient {
 			color: opts.color,
 			relaunch: opts.relaunch,
 			launch: opts.launch,
+			restore: opts.restore,
 		})
 	}
 
@@ -350,6 +436,17 @@ export class DaemonClient {
 
 	setStatus(session: string, pane: string, status: string, task?: string): Promise<void> {
 		return this.request({ op: "setStatus", session, pane, status, task })
+	}
+
+	/** Record which agent conversation `pane` is in, so a cold restore can resume exactly it. */
+	setAgentSession(
+		session: string,
+		pane: string,
+		agent: string,
+		sessionId: string,
+		transcript?: string,
+	): Promise<void> {
+		return this.request({ op: "setAgentSession", session, pane, agent, sessionId, transcript })
 	}
 
 	getStatus(session: string): Promise<{ entries: StatusEntry[] }> {
@@ -453,8 +550,8 @@ export class DaemonClient {
 
 /**
  * Kill every pane of a session in a running daemon, without ever spawning one.
- * Used by CLI `delete` so the daemon releases its capture-file handles before
- * the session's scrollback is removed. No-op if no daemon is running.
+ * Used by CLI `delete` so the daemon stops writing the session's pane snapshots
+ * before the session's scrollback directory is removed. No-op if no daemon is running.
  */
 export async function killSessionPanes(session: string): Promise<void> {
 	const dc = new DaemonClient()

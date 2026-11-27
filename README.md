@@ -47,7 +47,7 @@ Shells live in a background daemon, not in the windows. Close a window and its s
 - **Real tiled windows.** Panes are terminal windows of your own terminal emulator, tiled in columns and strips around the command center. Nothing overlaps.
 - **The formation follows you.** Drag or resize the command center, even onto another monitor, and every pane re-tiles around it.
 - **Persistent sessions.** Closing a window detaches it; the shell keeps running in the daemon until you reattach.
-- **Warm and cold restore.** Reopen a live session instantly, or rebuild one after a reboot from captured scrollback, working directories and a whitelist of foreground programs.
+- **Warm and cold restore.** Reopen a live session with each pane's exact screen, or rebuild one after a reboot from saved terminal state: the same history, directory and command line, with Claude Code and other agents resuming their own conversation.
 - **Agent orchestration.** Claude Code, Codex, Gemini CLI, Copilot, Cursor, Goose, Amp, Kilo Code, Qwen Code, OpenCode and Droid get ordo's MCP tools automatically, with no setup.
 - **Scriptable.** Everything the launcher does is also a plain subcommand, with tab completion for PowerShell, bash and zsh.
 - **Local titles.** A 350M-parameter model running on your machine names each session after what you are doing. No API calls.
@@ -91,11 +91,43 @@ curl -fsSL https://raw.githubusercontent.com/TBLgGamin/ordo/main/scripts/uninsta
 
 ### Launcher
 
-The command center shows saved sessions, their panes and daemon activity. Keys are listed along the bottom: `n` new, `a` add pane, `s` open, `c` close, `r` rename, `d` delete, `v` verbose, `q` quit.
+The command center shows saved sessions, their panes and daemon activity. Keys are listed along the bottom: `n` new, `a` add pane, `↑`/`↓` select a session, `↵` open it, `c` close, `r` rename, `d` delete, `o` office, `v` verbose, `q` quit.
 
 <p align="center">
   <img src="apps/web/public/product/launcher-cli.png" alt="ordo's command center with the sessions list and activity log" width="100%">
 </p>
+
+### Office
+
+Press `o` in an open session and the command center turns into a pixel-art office: every pane is a character at its own desk, doing what its agent is doing (thinking, editing a file, running a command, reading, searching, working the todo board or waiting for your answer). `o` or `Esc` goes back to the activity log.
+
+Drag a character to act on its pane:
+
+| Drop it on | What happens |
+| --- | --- |
+| Outside the room, or the door (`dismiss`) | Asks before ending the pane's shell for good |
+| The mug (`pause`) | Interrupts the agent with Ctrl+C |
+| The red phone (`ask`) | Lets you type a prompt for the agent |
+| `todos`, `run tests`, `save work`, `review` | Sends that station's prompt to the agent's CLI |
+| Another character's desk | Tells the agent to sync with that neighbour over ordo's tools |
+
+Plain shells are not agents, so they only take the door, the mug and the phone. A double click on a character brings its terminal window to the front, and a click on the wall's todo board lists every agent's tasks.
+
+The keyboard does the same: `←`/`→` select a character, `↵` focuses its window, `1`-`9` send it to a station, `p` prompts it, `i` interrupts it, `x` dismisses it, `b` shows the todo board, `a` adds a pane.
+
+Stations come from `office.json` in ordo's data directory (`%APPDATA%\ordo\office.json` on Windows, see [Configuration](#configuration) for the other systems). An entry changes a built-in station by `id` (`door`, `board`, `coffee`, `tests`, `megaphone`, `ship`, `review`, and `pair` for the desk-to-desk prompt) or, with a `prompt`, adds a new one:
+
+```json
+{
+  "stations": [
+    { "id": "tests", "prompt": "Run bun run ci and fix every failure." },
+    { "id": "docs", "label": "docs", "icon": "book", "prompt": "Update the docs for your changes." },
+    { "id": "review", "enabled": false }
+  ]
+}
+```
+
+Entries may set `label` (up to 12 characters), `icon`, `prompt` and `enabled`; `{name}` and `{other}` in a prompt stand for the dropped agent and the desk's owner. `door`, `coffee` and `megaphone` only take `label` and `enabled`, and `pair` only `prompt` and `enabled`. A broken file is reported in the log and the defaults are used.
 
 ### Command line
 
@@ -156,8 +188,8 @@ ordo is configured through environment variables.
 | `ORDO_SESSION` | detected | Session used by CLI commands; set automatically inside panes |
 | `ORDO_SHELL` | `pwsh` on Windows, `$SHELL` elsewhere | Shell launched in panes |
 | `ORDO_TERMINAL` | auto-detected | Force a specific terminal emulator |
-| `ORDO_RESTORE_PROGRAMS` | built-in list | Foreground programs relaunched on cold restore |
-| `ORDO_SCROLLBACK` | `1000` | Lines of captured scrollback replayed on restore |
+| `ORDO_RESTORE_PROGRAMS` | built-in list | Programs whose exact command line is re-run on cold restore |
+| `ORDO_SCROLLBACK` | `2000` | Lines of history the daemon keeps per pane, for reattach and restore |
 | `ORDO_CENTER_W`, `ORDO_CENTER_H` | `0.48`, `0.5` | Command center size as a fraction of the monitor |
 | `ORDO_GAP` | `2` | Pixel gap between tiled windows |
 | `ORDO_COLOR` | `tab` | Pane colouring: `tab`, `bg`, `both` or `off` |
@@ -176,7 +208,7 @@ ordo splits the job in two. A detached daemon owns every shell, and windows are 
 flowchart LR
     subgraph Daemon["Daemon (outlives every window)"]
         D[ordo daemon<br/>127.0.0.1 + token] --> P[Panes:<br/>shells on Bun PTY]
-        P --> C[Scrollback capture<br/>and cwd per pane]
+        P --> C[Terminal state snapshot<br/>and cwd per pane]
     end
     subgraph Windows["Your desktop"]
         CC[Command center<br/>launcher + orchestrator] --> W[One terminal window<br/>per pane, tiled]
@@ -189,9 +221,9 @@ flowchart LR
     T -.-> CC
 ```
 
-- **Daemon.** Started on demand and detached from the terminal. It listens on loopback with a random per-start token and runs each pane's shell on Bun's built-in PTY, keeping a ring buffer for reattach and a capture file for cold restore.
+- **Daemon.** Started on demand and detached from the terminal. It listens on loopback with a random per-start token and runs each pane's shell on Bun's built-in PTY. A headless xterm per pane holds the real terminal state: a reattached window gets that exact screen, and a snapshot of it is written to disk every few seconds for cold restore. Errors go to `daemon.log` in the data directory.
 - **Windows and tiling.** Windows Terminal plus Win32 window APIs on Windows, AppleScript for Terminal.app and iTerm2 on macOS, and Xlib on Linux X11. Pane windows are thin clients that pipe input and output to the daemon.
-- **Restore.** A warm restore reattaches windows to still-running shells. A cold restore starts a fresh shell in the saved directory, replays the captured screen through a headless xterm, and relaunches the foreground program if it is on the restore whitelist.
+- **Restore.** A warm restore reattaches windows to still-running shells. A cold restore starts a fresh shell in the saved directory, shows the saved history above a `restored` line, and re-runs the exact command line the pane was running if its program is on the restore whitelist. Shell integration (PowerShell, bash, zsh, fish) reports each command line; agents resume their conversation (`claude --resume <id>` through a `SessionStart` hook, `--continue` or the agent's equivalent otherwise). If the daemon dies, the command center starts a new one and restores the session the same way.
 - **Agents.** At every command center start, ordo registers `ordo mcp` in the config of each agent CLI it finds (`~/.claude.json`, `~/.codex/config.toml` and others). Tools are scoped to the caller's own session.
 - **Names and titles.** Sessions and panes get Roman ranks such as `centurion-optio` as stable ids. A 350M-parameter GGUF model, run in-process through node-llama-cpp, writes the human title from recent pane output.
 

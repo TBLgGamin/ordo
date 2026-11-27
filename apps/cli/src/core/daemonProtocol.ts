@@ -1,3 +1,5 @@
+import type { AgentSession } from "./relaunch"
+
 /**
  * Wire protocol for the persistent session daemon.
  *
@@ -8,7 +10,7 @@
  *    daemon pushes newline-JSON events (pane state changes).
  *  - "attach"  (pane client ↔ daemon): bound to one pane.
  *       • client → daemon: newline-JSON frames (input as base64, or resize).
- *       • daemon → client: RAW terminal bytes (ring-buffer replay, then live).
+ *       • daemon → client: RAW terminal bytes (serialized screen state, then live).
  *         Low-volume control goes as JSON one way; the high-volume output stream
  *         stays raw the other way. The daemon closes the socket when the shell
  *         exits.
@@ -16,7 +18,7 @@
  * Reuses `encode` / `LineDecoder` from protocol.ts for all newline-JSON framing.
  */
 
-export const PROTOCOL_VERSION = 5
+export const PROTOCOL_VERSION = 6
 
 export interface ControlHello {
 	kind: "control"
@@ -52,9 +54,11 @@ export type ControlRequest =
 			pane: string
 			cwd?: string
 			color?: string
-			/** Cold-restore only: re-launch this whitelisted foreground program. */
+			/** Restore only: the exact command line to re-run. */
 			relaunch?: string
 			launch?: string
+			/** Seed the pane from its saved snapshot (cold restore). Absent → a fresh pane. */
+			restore?: boolean
 	  }
 	| { id: number; op: "getState"; session: string }
 	| { id: number; op: "killPane"; session: string; pane: string }
@@ -111,6 +115,17 @@ export type ControlRequest =
 			timeoutMs?: number
 	  }
 	| { id: number; op: "interrupt"; session: string; pane: string }
+	| {
+			id: number
+			op: "setAgentSession"
+			session: string
+			pane: string
+			agent: string
+			sessionId: string
+			transcript?: string
+	  }
+	/** Re-point this control connection at another session (one connection per command center). */
+	| { id: number; op: "claimSession"; session?: string }
 	| { id: number; op: "shutdown" }
 
 /** Daemon → orchestrator responses. */
@@ -126,6 +141,10 @@ export interface PaneState {
 	color?: string
 	lastCommand?: string
 	foreground?: string
+	/** Command line executing right now (shell integration marks); absent at a prompt. */
+	running?: string
+	/** The agent conversation currently open in this pane (reported by the agent's hook). */
+	agentSession?: AgentSession
 	/** Whether the pane's shell is alive (warm) — false once it exits. */
 	live: boolean
 }

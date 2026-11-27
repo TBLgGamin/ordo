@@ -4,13 +4,17 @@
  * It owns every pane's shell + ConPTY and stays alive after the app and its
  * windows close (launched windowless via `Start-Process -WindowStyle Hidden`).
  * Pane clients (one per Windows Terminal pane) attach over loopback TCP to pipe
- * I/O; closing a window just detaches — the shell keeps running. Reopening the
- * session re-attaches to the *same live shell* (warm restore, no reconstruction).
+ * I/O; closing a window just detaches — the shell keeps running. Each pane keeps
+ * a terminal model of its screen, so reopening the session re-attaches to the
+ * *same live shell* and paints the window with its exact current state (warm
+ * restore, no replay of old output).
  *
  * Across a reboot (when the daemon is gone) it cold-restores from the per-pane
- * capture file + saved cwd (best-effort, the only option once the process died).
+ * terminal-state snapshot + saved cwd and re-runs the exact command that was
+ * running — the only option once the process died.
  *
  * Discovery: writes %APPDATA%\ordo\daemon.json = { port, token, pid }.
+ * Diagnostics: console output goes to %APPDATA%\ordo\daemon.log.
  *
  * Invoked as: bun daemon/daemon.ts   (no args; reads/writes daemon.json)
  */
@@ -18,7 +22,7 @@
 import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { Socket, TCPSocketListener } from "bun"
-import { CLIENT_OVERFLOW_BYTES, RESTORE_PROGRAMS } from "../core/config"
+import { AGENT_PROGRAMS, CLIENT_OVERFLOW_BYTES, RESTORE_PROGRAMS } from "../core/config"
 import { daemonInfoPath, readDaemonInfo } from "../core/daemonInfo"
 import type {
 	AttachClientMsg,
@@ -38,10 +42,16 @@ import type {
 import { PROTOCOL_VERSION } from "../core/daemonProtocol"
 import { errMessage } from "../core/errors"
 import { encode, LineDecoder } from "../core/protocol"
-import { ordoDir, scrollbackPath } from "../core/session"
+import { ordoDir } from "../core/session"
 import { acquireSingletonLock, type SingletonLock, singletonLockSupported } from "../platform/lock"
-import { buildProcessIndex, deepestWhitelisted, snapshotProcesses } from "../platform/procScan"
+import {
+	buildProcessIndex,
+	deepestWhitelisted,
+	type ProcInfo,
+	snapshotProcesses,
+} from "../platform/procScan"
 import { runShellArgv } from "../platform/shell"
+import { installDaemonLog } from "./log"
 import { ALL_WAITABLE_EVENTS, clampInt, matchEventWaiter, matchWaiter } from "./messages"
 import { Pane, type SockState } from "./pane"
 import { SocketWriter } from "./socketWriter"
@@ -80,6 +90,8 @@ const RUN_DEFAULT_MS = 30000
 const RUN_MIN_MS = 1000
 const RUN_MAX_MS = 300000
 const RUN_OUTPUT_CAP = 256 * 1024
+/** Ids an agent's hook may report: what Claude Code, Codex & co. actually use, nothing path-like. */
+const AGENT_SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -196,17 +208,23 @@ class Daemon {
 	private fgTimer?: ReturnType<typeof setInterval>
 	private lock: SingletonLock | null = null
 
-	/** One process-table scan per tick resolves every pane's foreground program. */
+	/** One process-table scan per tick resolves the foreground program of every pane that needs it. */
 	private startForegroundScan(): void {
 		if (this.fgTimer || RESTORE_PROGRAMS.size === 0) return
 		if (this.controls.size === 0 || this.panes.size === 0) return
 		this.fgTimer = setInterval(() => {
 			if (this.controls.size === 0) return
-			const index = buildProcessIndex(snapshotProcesses())
+			let index: Map<number, ProcInfo[]> | undefined
 			for (const pane of this.panes.values()) {
-				if (pane.alive && pane.state.pid !== undefined) {
-					pane.updateForeground(deepestWhitelisted(index, pane.state.pid, RESTORE_PROGRAMS))
+				const pid = pane.state.pid
+				if (!pane.alive || pid === undefined) continue
+				// An integrated shell sitting at its prompt has nothing running: no scan needed.
+				if (!pane.needsForegroundScan) {
+					pane.updateForeground(null)
+					continue
 				}
+				index ??= buildProcessIndex(snapshotProcesses())
+				pane.updateForeground(deepestWhitelisted(index, pid, RESTORE_PROGRAMS))
 			}
 		}, 2000)
 	}
@@ -219,6 +237,13 @@ class Daemon {
 	}
 
 	async start(): Promise<void> {
+		installDaemonLog()
+		process.on("uncaughtException", (err) => {
+			console.error("[ordo daemon] uncaught:", err)
+		})
+		process.on("unhandledRejection", (err) => {
+			console.error("[ordo daemon] unhandled rejection:", err)
+		})
 		const lockPath = join(ordoDir(), "daemon.singleton")
 		this.lock = acquireSingletonLock(lockPath)
 		if (!this.lock) {
@@ -242,11 +267,7 @@ class Daemon {
 						decoder: new LineDecoder<Hello | ControlRequest | AttachClientMsg>(undefined, (line) =>
 							console.error(`[ordo daemon] dropped malformed line (${line.length} chars)`),
 						),
-						writer: new SocketWriter(sock, CLIENT_OVERFLOW_BYTES, () => {
-							try {
-								sock.end()
-							} catch {}
-						}),
+						writer: new SocketWriter(sock, CLIENT_OVERFLOW_BYTES, () => this.onOverflow(sock)),
 					}
 				},
 				data: (sock, chunk) => this.onData(sock, chunk),
@@ -270,42 +291,45 @@ class Daemon {
 		process.on("SIGINT", graceful)
 		process.on("SIGTERM", graceful)
 		process.on("SIGBREAK", graceful)
-		process.on("uncaughtException", (err) => {
-			console.error("[ordo daemon] uncaught:", err)
-		})
-		process.on("unhandledRejection", (err) => {
-			console.error("[ordo daemon] unhandled rejection:", err)
-		})
 		process.on("exit", () => {
 			for (const pane of this.panes.values()) {
 				try {
-					pane.kill()
+					pane.kill("shutdown")
 				} catch {}
 			}
 		})
 	}
 
+	/**
+	 * Save every pane's snapshot (the next daemon cold-restores from them), then stop.
+	 * The panes end as "shutdown": their files stay and no paneExited is reported, so a
+	 * command center that is still open keeps them in its session.
+	 */
 	private shutdownAll(code: number): void {
 		if (this.shuttingDown) return
 		this.shuttingDown = true
-		const flushes: Promise<void>[] = []
-		for (const pane of this.panes.values()) {
+		const panes = [...this.panes.values()]
+		const finish = () => {
+			for (const pane of panes) {
+				try {
+					pane.kill("shutdown")
+				} catch {}
+			}
 			try {
-				pane.kill()
-				flushes.push(pane.flushed)
+				this.server?.stop(true)
 			} catch {}
+			try {
+				if (readDaemonInfo()?.pid === process.pid) rmSync(daemonInfoPath(), { force: true })
+			} catch {}
+			try {
+				this.lock?.release()
+			} catch {}
+			process.exit(code)
 		}
-		try {
-			this.server?.stop(true)
-		} catch {}
-		try {
-			if (readDaemonInfo()?.pid === process.pid) rmSync(daemonInfoPath(), { force: true })
-		} catch {}
-		try {
-			this.lock?.release()
-		} catch {}
-		const done = () => process.exit(code)
-		Promise.race([Promise.allSettled(flushes), sleep(500)]).then(done, done)
+		Promise.race([Promise.allSettled(panes.map((p) => p.saveSnapshot())), sleep(1500)]).then(
+			finish,
+			finish,
+		)
 	}
 
 	private onData(sock: Socket<SockState>, chunk: Uint8Array): void {
@@ -379,27 +403,33 @@ class Daemon {
 						reply({ id: req.id, ok: true, result: { warm: true, state: existing.state } })
 						break
 					}
-					const capture = scrollbackPath(req.session, req.pane)
-					const cold = existsSync(capture)
+					const restore = req.restore === true
 					const pane = new Pane(
 						req.session,
 						req.pane,
 						{
 							cwd: req.cwd,
 							color: req.color,
-							replay: cold,
-							relaunch: cold ? req.relaunch : undefined,
+							restore,
+							relaunch: restore ? req.relaunch : undefined,
 							launch: req.launch,
 						},
 						(e) => this.emit(e),
-						(purged) => {
-							this.panes.delete(k)
-							this.statuses.delete(k)
+						(reason) => {
+							// A pane replaced under the same name must not take its successor's entries.
+							const current = this.panes.get(k) === pane
+							if (current) {
+								this.panes.delete(k)
+								this.statuses.delete(k)
+							}
 							this.stopForegroundScanIfIdle()
+							// A daemon shutdown ends every pane on purpose: it must not look like the
+							// shells exited, the command center keeps them for the next restore.
+							if (reason === "shutdown" || !current) return
 							// A purged pane (user closed its window) reports paneClosed so the
 							// orchestrator de-registers it; a plain shell exit reports paneExited.
 							this.emit({
-								event: purged ? "paneClosed" : "paneExited",
+								event: reason === "purge" ? "paneClosed" : "paneExited",
 								session: req.session,
 								pane: req.pane,
 							})
@@ -407,7 +437,11 @@ class Daemon {
 					)
 					this.panes.set(k, pane)
 					this.startForegroundScan()
-					reply({ id: req.id, ok: true, result: { warm: false, cold, state: pane.state } })
+					reply({
+						id: req.id,
+						ok: true,
+						result: { warm: false, cold: pane.restored, state: pane.state },
+					})
 					this.emit({ event: "paneCreated", session: req.session, state: pane.state })
 					break
 				}
@@ -502,6 +536,35 @@ class Daemon {
 					setTimeout(finish, 250)
 					break
 				}
+				case "setAgentSession": {
+					const pane = this.panes.get(key(req.session, req.pane))
+					if (!pane?.alive) {
+						reply({ id: req.id, ok: false, error: "no such pane" })
+					} else if (!AGENT_PROGRAMS.has(req.agent)) {
+						reply({ id: req.id, ok: false, error: "unknown agent" })
+					} else if (typeof req.sessionId !== "string" || !AGENT_SESSION_ID.test(req.sessionId)) {
+						reply({ id: req.id, ok: false, error: "invalid session id" })
+					} else {
+						pane.setAgentSession({
+							agent: req.agent,
+							id: req.sessionId,
+							transcript: typeof req.transcript === "string" ? req.transcript : undefined,
+						})
+						reply({ id: req.id, ok: true })
+					}
+					break
+				}
+				case "claimSession": {
+					sock.data.ownedSession = req.session
+					reply({ id: req.id, ok: true })
+					break
+				}
+				default: {
+					// An op this daemon does not know (a client from another version): answer, don't leave it waiting.
+					const stray = req as { id: number }
+					reply({ id: stray.id, ok: false, error: "unknown op" })
+					break
+				}
 			}
 		} catch (err) {
 			reply({ id: req.id, ok: false, error: errMessage(err) })
@@ -512,7 +575,7 @@ class Daemon {
 		const pane = sock.data.paneKey ? this.panes.get(sock.data.paneKey) : undefined
 		if (!pane) return
 		if (msg.t === "i") pane.input(Buffer.from(msg.d, "base64"))
-		else if (msg.t === "r") pane.resize(msg.c, msg.r)
+		else if (msg.t === "r") pane.resizeFrom(sock, msg.c, msg.r)
 	}
 
 	private async deliverTo(
@@ -779,6 +842,23 @@ class Daemon {
 		} catch {}
 	}
 
+	/**
+	 * A client's backlog passed the limit. A pane window that only fell behind is
+	 * repainted from its pane's screen state; anything else is dropped.
+	 */
+	private onOverflow(sock: Socket<SockState>): void {
+		const paneKey = sock.data.kind === "attach" ? sock.data.paneKey : undefined
+		const pane = paneKey ? this.panes.get(paneKey) : undefined
+		if (pane?.alive && pane.resync(sock)) return
+		try {
+			sock.terminate()
+		} catch {
+			try {
+				sock.end()
+			} catch {}
+		}
+	}
+
 	private onClose(sock: Socket<SockState>): void {
 		if (this.controls.delete(sock)) {
 			this.stopForegroundScanIfIdle()
@@ -840,4 +920,7 @@ class Daemon {
 	}
 }
 
-void new Daemon().start()
+void new Daemon().start().catch((err) => {
+	console.error("[ordo daemon] failed to start:", err)
+	process.exit(1)
+})

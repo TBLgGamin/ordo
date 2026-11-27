@@ -31,7 +31,7 @@ export class SessionTitler {
 	private pendingSince?: number
 
 	constructor(
-		private readonly getActivity: () => string | null,
+		private readonly getActivity: () => Promise<string | null>,
 		private readonly onTitle: (title: string) => void,
 	) {}
 
@@ -49,10 +49,10 @@ export class SessionTitler {
 	private async regenerate(): Promise<void> {
 		if (this.busy) return
 		this.pendingSince = undefined
-		const activity = this.getActivity()
-		if (!activity || activity === this.lastTitledActivity) return
 		this.busy = true
 		try {
+			const activity = await this.getActivity()
+			if (!activity || activity === this.lastTitledActivity) return
 			const title = await generateTitle(activity)
 			this.lastTitledActivity = activity
 			if (title) {

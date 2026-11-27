@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { relativeTime, truncate } from "../src/cli/format"
+import { paneCountLabel, relativeTime, sessionHeading, truncate } from "../src/cli/format"
 import { sessionChunks } from "../src/cli/styled"
 import type { SessionState } from "../src/core/session"
 
@@ -27,6 +27,29 @@ describe("truncate", () => {
 	})
 })
 
+describe("session labels", () => {
+	const rect = { x: 0, y: 0, w: 1, h: 1 }
+	const pane = (id: string) => ({ id, direction: "right" as const, rect })
+	const session = (over: Partial<SessionState> = {}): SessionState => ({
+		id: "centurion",
+		updatedAt: new Date().toISOString(),
+		center: rect,
+		satellites: [],
+		...over,
+	})
+
+	test("the heading is the title, or the id when untitled", () => {
+		expect(sessionHeading(session({ title: "Ship it" }))).toBe("Ship it")
+		expect(sessionHeading(session())).toBe("centurion")
+	})
+
+	test("the pane count is pluralized", () => {
+		expect(paneCountLabel(session())).toBe("0 panes")
+		expect(paneCountLabel(session({ satellites: [pane("a")] }))).toBe("1 pane")
+		expect(paneCountLabel(session({ satellites: [pane("a"), pane("b")] }))).toBe("2 panes")
+	})
+})
+
 describe("sessionChunks", () => {
 	const sample: SessionState = {
 		id: "centurion",
@@ -36,10 +59,10 @@ describe("sessionChunks", () => {
 	}
 
 	test("produces chunks and does not throw for a live session", () => {
-		expect(sessionChunks(sample, true).length).toBeGreaterThan(0)
+		expect(sessionChunks(sample, { live: true }).length).toBeGreaterThan(0)
 	})
 
 	test("tolerates a satellite with no color", () => {
-		expect(() => sessionChunks(sample, false)).not.toThrow()
+		expect(() => sessionChunks(sample, { live: false })).not.toThrow()
 	})
 })

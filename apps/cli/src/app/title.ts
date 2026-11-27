@@ -15,9 +15,7 @@
  * (it wasn't trained with one), so we send the gathered activity verbatim.
  */
 
-import { readFileSync } from "node:fs"
 import { MODELS_DIR, TITLE_MODEL_URI } from "../core/config"
-import { scrollbackPath } from "../core/session"
 
 // node-llama-cpp's types — imported lazily so the native binding only loads if
 // titling actually runs (and a missing/broken install can't crash startup).
@@ -44,32 +42,17 @@ const RETRY_BASE_MS = 60_000
 const RETRY_CAP_MS = 3_600_000
 
 /**
- * How much of each pane's capture tail to read / feed. Generous on purpose:
- * we want the title to reflect the whole session, not the last command. The
- * char cap is only a coarse safety net — the precise limit is enforced in
- * tokens against the model context right before generation.
+ * How much of each pane's screen text to feed. Generous on purpose: we want the
+ * title to reflect the whole session, not the last command. The char cap is only
+ * a coarse safety net — the precise limit is enforced in tokens against the
+ * model context right before generation.
  */
-const READ_TAIL_BYTES = 256 * 1024
 const LINES_PER_PANE = 200
 const MAX_PROMPT_CHARS = 32_000
 /** Model context (tokens) for the title context; prompts are trimmed to fit. */
 const CONTEXT_SIZE = 8192
 /** Tokens reserved for the chat template wrapper + the generated title. */
 const CONTEXT_RESERVE_TOKENS = 128
-
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching VT CSI escape bytes
-const ANSI_CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching VT OSC escape bytes
-const ANSI_OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching two-byte VT escapes
-const ANSI_ESC = /\x1b[@-Z\\-_]/g
-const CR = /\r/g
-const captureDecoder = new TextDecoder()
-
-/** Strip the ANSI/VT control sequences out of raw terminal capture. */
-function stripAnsi(s: string): string {
-	return s.replace(ANSI_CSI, "").replace(ANSI_OSC, "").replace(ANSI_ESC, "").replace(CR, "")
-}
 
 /**
  * Shell-prompt prefixes across the platforms we run on. A line that is ONLY a
@@ -109,8 +92,8 @@ export function stripPromptPrefix(line: string): string {
 }
 
 /**
- * Clean raw (ANSI-stripped) capture text into signal lines: prompts stripped
- * off commands, prompt-only/decoration lines dropped, consecutive duplicates
+ * Clean a pane's plain screen text into signal lines: prompts stripped off
+ * commands, prompt-only/decoration lines dropped, consecutive duplicates
  * (TUI redraws, spinners) collapsed.
  */
 export function cleanCaptureLines(text: string): string[] {
@@ -124,17 +107,6 @@ export function cleanCaptureLines(text: string): string[] {
 		out.push(line)
 	}
 	return out
-}
-
-/** Read the cleaned tail of one pane's scrollback capture. */
-function paneTail(sessionId: string, paneId: string): string[] {
-	try {
-		const buf = readFileSync(scrollbackPath(sessionId, paneId))
-		const tail = buf.subarray(Math.max(0, buf.byteLength - READ_TAIL_BYTES))
-		return cleanCaptureLines(stripAnsi(captureDecoder.decode(tail))).slice(-LINES_PER_PANE)
-	} catch {
-		return []
-	}
 }
 
 /** The newest whole lines of `lines` that fit in `budget` characters (joined with "\n"). */
@@ -158,9 +130,9 @@ function tailWithin(lines: string[], budget: number): string[] {
  * lines, so one chatty pane can't push the others out of the title.
  * Returns null when there's nothing meaningful to title yet.
  */
-export function gatherActivity(sessionId: string, paneIds: string[]): string | null {
-	const panes = paneIds
-		.map((id) => ({ id, lines: paneTail(sessionId, id) }))
+export function gatherActivity(texts: Array<{ id: string; text: string }>): string | null {
+	const panes = texts
+		.map(({ id, text }) => ({ id, lines: cleanCaptureLines(text).slice(-LINES_PER_PANE) }))
 		.filter((p) => p.lines.length > 0)
 	if (panes.length === 0) return null
 	const header = (id: string) => `${id}:\n`.length

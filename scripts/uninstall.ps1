@@ -107,6 +107,17 @@ function Remove-Data {
 	}
 }
 
+function Remove-AgentHooks {
+	Write-Step 'Removing agent hooks'
+	$entry = Join-Path $InstallDir 'apps\cli\src\index.ts'
+	if ((Test-CommandExists 'bun') -and (Test-Path $entry)) {
+		$result = Invoke-Quiet 'bun' @('run', $entry, '__unhook')
+		if ($result.Code -eq 0) {
+			Write-Info 'removed the Claude Code session hook'
+		}
+	}
+}
+
 function Remove-AppFiles {
 	Write-Step 'Removing ordo application files'
 	if (Test-Path $InstallDir) {
@@ -122,6 +133,7 @@ Write-Host "$PurpleBold Uninstalling ordo.$Reset"
 Stop-Daemon
 Unregister-Command
 Remove-Completion
+Remove-AgentHooks
 Remove-AppFiles
 Remove-Data
 Write-Host ''

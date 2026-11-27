@@ -1,327 +1,278 @@
-import { statSync } from "node:fs"
+import { appendFileSync } from "node:fs"
 import { join } from "node:path"
 import {
 	BoxRenderable,
+	bg,
 	bold,
 	type CliRenderer,
 	decodePasteBytes,
-	dim,
 	fg,
 	type KeyEvent,
 	type PasteEvent,
-	ScrollBoxRenderable,
 	StyledText,
 	TextRenderable,
 } from "@opentui/core"
+import type { AgentActivity } from "../app/activity"
 import { Orchestrator } from "../app/orchestrator"
-import { listSessionNames, loadSession, type SessionState, sessionsDir } from "../core/session"
-import { animateOnce, attachAnimations, spin, sweepLoop } from "./anim"
-import { relativeTime } from "./format"
+import { ordoDir } from "../core/session"
+import { animateOnce, attachAnimations, spin } from "./anim"
 import {
 	handleKey,
 	handlePaste,
 	type InputAction,
+	type InputMode,
 	type InputResult,
 	type InputState,
+	type KeyLike,
+	type View,
 } from "./input"
 import type { LaunchIntent, PaneSeed } from "./launch"
-import { type LogEntry, LogStore } from "./logstore"
-import { LOGO_MARK, logEntryChunks, logoMarkChunks, PURPLE, sessionChunks } from "./styled"
-import { mixHex, PURPLE_BRIGHT, TRACK_BG } from "./theme"
+import type { LogEntry } from "./logstore"
+import type { OfficeEffect } from "./office/pointer"
+import type { ActorInput } from "./office/scene"
+import { loadStations } from "./office/stations"
+import { createOfficeView } from "./office/view"
+import { ACCENT, BG, DANGER, FG, FG_DIM, FG_MUTED, mixHex, SURFACE_HI, WARN } from "./theme"
+import { createActivityLog } from "./views/activityLog"
+import { createHero, HERO_RECENT_LINES } from "./views/hero"
+import { createSidebar } from "./views/sidebar"
+import { createStatusBar, type StatusCommand } from "./views/statusBar"
 
-interface LoadedSession {
-	state: SessionState
-	mtimeMs: number
-}
-
-/** Parse saved sessions, re-reading only files whose mtime changed since last call. */
-function makeSessionLoader() {
-	const cache = new Map<string, { mtimeMs: number; state: SessionState }>()
-	return (): LoadedSession[] => {
-		const dir = sessionsDir()
-		const names = listSessionNames()
-		const present = new Set(names)
-		for (const key of [...cache.keys()]) if (!present.has(key)) cache.delete(key)
-		const out: LoadedSession[] = []
-		for (const name of names) {
-			let mtimeMs: number
-			try {
-				mtimeMs = statSync(join(dir, `${name}.json`)).mtimeMs
-			} catch {
-				continue
-			}
-			const hit = cache.get(name)
-			if (hit && hit.mtimeMs === mtimeMs) {
-				out.push({ state: hit.state, mtimeMs })
-				continue
-			}
-			const state = loadSession(name)
-			if (!state) continue
-			cache.set(name, { mtimeMs, state })
-			out.push({ state, mtimeMs })
-		}
-		return out.sort((a, b) => (b.state.updatedAt ?? "").localeCompare(a.state.updatedAt ?? ""))
-	}
-}
-
-/** Newest-first cap on the log lines actually rendered (full history in the store). */
-const MAX_LOG_LINES = 200
 /** Below this width the sidebar stacks on top of the main area instead of beside it. */
 const NARROW_COLS = 64
 /** Below this width the statusline switches to its short labels. */
 const COMPACT_BAR_COLS = 90
-/** Below this height the brand strip inside the activity frame is hidden. */
+/** Below this height the wordmark in the sidebar is hidden. */
 const LOGO_MIN_ROWS = 18
 /** Sidebar width by terminal width (wide / medium). */
-const SIDEBAR_WIDE = 32
-const SIDEBAR_MEDIUM = 26
+const WIDE_COLS = 92
+const SIDEBAR_WIDE = 34
+const SIDEBAR_MEDIUM = 28
+/** Below this width the header drops its view tabs. */
+const TABS_MIN_COLS = 44
+/** Side margin of the header in the office, lining its text up with the canvas. */
+const OFFICE_GUTTER = 2
+/** The cross-fades into the office and back out of it, in ms. */
+const ENTER_MS = 700
+const EXIT_MS = 600
+/** How long the latest warning or error stays under the office canvas, in ms. */
+const NOTICE_MS = 4000
+
+/** The status chip to flash when a key moves the input into a mode. */
+const MODE_FLASH: Partial<Record<InputMode, string>> = {
+	rename: "r",
+	confirmDelete: "d",
+	prompt: "p",
+	confirmKill: "x",
+}
+
+/** Append an unexpected error to launcher.log; the TUI owns the screen, so nothing else would. */
+function logLauncherError(err: unknown): void {
+	try {
+		const text = err instanceof Error ? (err.stack ?? err.message) : String(err)
+		appendFileSync(join(ordoDir(), "launcher.log"), `${new Date().toISOString()} ${text}\n`)
+	} catch {}
+}
 
 // ---------------------------------------------------------------------------
-// Command center — a session launcher/browser; `n` new, `a` add pane, `s` open
+// Command center — a session launcher/browser; `n` new, `a` add pane, `↵` open
 // ---------------------------------------------------------------------------
 export async function runOrchestrator(renderer: CliRenderer, launch: LaunchIntent) {
 	const orchestrator = new Orchestrator()
 	attachAnimations(renderer)
 
-	// Input state: "open"/"delete"/"rename" modes await text typed into the input
-	// area; "confirmDelete" waits for a y/n; "none" is the resting state where the
-	// single-key commands act.
+	// Input state: "rename" awaits text typed into the input line; "confirmDelete"
+	// waits for a y/n; "none" is the resting state where the single-key commands act.
 	let buffer = ""
-	let mode: "none" | "open" | "delete" | "rename" | "confirmDelete" = "none"
+	let mode: InputMode = "none"
 	let pendingDelete = ""
+	let pendingKill = ""
+	let promptTarget = ""
 
-	// The main area is the running activity log, backed by this full-history
-	// store; `v` toggles the verbose view (everything, timestamped).
-	const logStore = new LogStore()
+	// Which view fills the main area: the activity log (or the launcher hero).
+	let view: View = "activity"
+
+	// `v` toggles the verbose log view (everything, timestamped).
 	let verbose = false
 
 	// Latest agent-reported status per pane (from `status` events), keyed by pane
 	// id; pruned when panes change.
 	const agentStatus = new Map<string, { status: string; task?: string }>()
+	// What each pane's agent is doing now (from `activity` events); pruned likewise.
+	const activity = new Map<string, AgentActivity>()
 
-	// Layout: the body (sessions sidebar beside the main activity area — stacked
-	// on narrow terminals), then a one-line statusline of commands. The brand
-	// mark lives inside the activity frame's top-left, not in its own header.
+	// The office dissolves in over the log (and back); view changes wait for it to finish.
+	let transitioning = false
+
+	// The latest warning or error, echoed under the office canvas for a few seconds: the
+	// log is out of sight there.
+	let notice: { text: string; level: "warn" | "error" } | undefined
+	let noticeTimer: ReturnType<typeof setTimeout> | undefined
+
+	// Layout: the body (sessions sidebar beside the main area — stacked on narrow
+	// terminals), then a one-line statusline of commands. No borders: panels are
+	// told apart by their background.
 	const root = new BoxRenderable(renderer, {
 		id: "root",
 		flexDirection: "column",
 		padding: 1,
 		flexGrow: 1,
+		backgroundColor: BG,
 	})
 	renderer.root.add(root)
 
 	const body = new BoxRenderable(renderer, { id: "body", flexDirection: "row", flexGrow: 1 })
 	root.add(body)
 
-	const sidebar = new BoxRenderable(renderer, {
-		id: "sidebar",
-		border: true,
-		borderStyle: "rounded",
-		borderColor: PURPLE,
-		title: " sessions ",
-		titleAlignment: "left",
-		flexDirection: "column",
-		paddingLeft: 1,
-		paddingRight: 1,
-		paddingTop: 1,
-		width: SIDEBAR_WIDE,
-		flexShrink: 0,
+	const sidebar = createSidebar(renderer, {
+		liveId: () => orchestrator.sessionId,
+		activity: (pane) => activity.get(pane),
+		statuses: agentStatus,
+		onOpen: (id) => void doOpen(id),
+		onDelete: (id) => armDelete(id),
+		onError: () => appendLog("session list error", "error"),
 	})
-	body.add(sidebar)
+	body.add(sidebar.node)
 
-	// Scrolls (↑/↓) when there are more sessions than fit. Thumb is purple too.
-	const scroll = new ScrollBoxRenderable(renderer, {
-		id: "sessionsScroll",
-		flexGrow: 1,
-		scrollY: true,
-		scrollX: false,
-		verticalScrollbarOptions: {
-			showArrows: false,
-			trackOptions: { foregroundColor: PURPLE, backgroundColor: TRACK_BG },
-		},
-	})
-	sidebar.add(scroll)
-
-	// A container we refill with one clickable row per saved session.
-	const listBox = new BoxRenderable(renderer, { id: "listBox", flexDirection: "column" })
-	scroll.add(listBox)
-
-	// --- main area: the running activity log + the input line -----------------
+	// --- main area: header, then the hero or the activity log, then the input line
 	const main = new BoxRenderable(renderer, {
 		id: "main",
-		border: true,
-		borderStyle: "rounded",
-		borderColor: PURPLE,
-		title: " activity ",
-		titleAlignment: "left",
 		flexDirection: "column",
 		flexGrow: 1,
-		marginLeft: 1,
-		paddingLeft: 1,
-		paddingRight: 1,
-		paddingTop: 1,
+		marginLeft: 2,
 	})
 	body.add(main)
 
-	// The brand strip pinned inside the activity frame's top-left: the compact
-	// ordo mark, with the dim session summary on the right.
-	const brandStrip = new BoxRenderable(renderer, {
-		id: "brandStrip",
+	// Header: the session's title and id on the left, the view tabs on the right.
+	const header = new BoxRenderable(renderer, {
+		id: "header",
 		flexDirection: "row",
-		flexShrink: 0,
 		justifyContent: "space-between",
-		alignItems: "flex-end",
+		flexShrink: 0,
+		height: 1,
 		marginBottom: 1,
 	})
-	main.add(brandStrip)
+	main.add(header)
 
-	const logoMark = new TextRenderable(renderer, {
-		id: "logoMark",
-		content: new StyledText(logoMarkChunks()),
-		flexShrink: 0,
-	})
-	brandStrip.add(logoMark)
-
-	const headerInfo = new TextRenderable(renderer, {
-		id: "headerInfo",
+	const headerTitle = new TextRenderable(renderer, {
+		id: "headerTitle",
 		content: "",
+		flexShrink: 1,
+		wrapMode: "none",
+		truncate: true,
+		selectable: false,
+	})
+	header.add(headerTitle)
+
+	const tabs = new BoxRenderable(renderer, {
+		id: "tabs",
+		flexDirection: "row",
 		flexShrink: 0,
 		marginLeft: 2,
 	})
-	brandStrip.add(headerInfo)
+	header.add(tabs)
 
-	// One light pass at a time: the intro build-in on launch, a shorter sweep on
-	// big session actions. Both settle back to the resting purple mark.
-	const logoCols = LOGO_MARK[0]?.length ?? 12
-	let logoBusy = false
-	function paintLogo(opts: { reveal?: number; sweep?: number | null }): void {
-		try {
-			logoMark.content = new StyledText(logoMarkChunks(opts))
-		} catch {}
-	}
-	/** Launch animation: the mark builds up from the bottom, then a light sweeps across. */
-	function logoIntro(): void {
-		if (logoBusy || !brandStrip.visible) return
-		logoBusy = true
-		animateOnce(
-			(t) => {
-				if (t < 0.4) paintLogo({ reveal: t / 0.4, sweep: null })
-				else paintLogo({ sweep: -3 + ((t - 0.4) / 0.6) * (logoCols + 6) })
-			},
-			{
-				duration: 1200,
-				ease: "inOutSine",
-				onDone: () => {
-					logoBusy = false
-					paintLogo({})
-				},
-			},
-		)
-	}
-	/** Shorter light pass across the mark, played when a session opens or is created. */
-	function logoSweep(): void {
-		if (logoBusy || !brandStrip.visible) return
-		logoBusy = true
-		animateOnce((t) => paintLogo({ sweep: -3 + t * (logoCols + 6) }), {
-			duration: 700,
-			ease: "inOutSine",
-			onDone: () => {
-				logoBusy = false
-				paintLogo({})
-			},
-		})
-	}
-
-	// The activity log: scroll back (mouse wheel) through what has happened.
-	// Curated by default; `v` switches to everything, with timestamps.
-	const logScroll = new ScrollBoxRenderable(renderer, {
-		id: "logScroll",
-		flexGrow: 1,
-		scrollY: true,
-		scrollX: false,
-		verticalScrollbarOptions: {
-			showArrows: false,
-			trackOptions: { foregroundColor: PURPLE, backgroundColor: TRACK_BG },
-		},
+	const activityTab = new TextRenderable(renderer, {
+		id: "tabActivity",
+		content: "",
+		selectable: false,
+		onMouseDown: () => setView("activity"),
 	})
-	main.add(logScroll)
+	tabs.add(activityTab)
+	const officeTab = new TextRenderable(renderer, {
+		id: "tabOffice",
+		content: "",
+		selectable: false,
+		onMouseDown: () => setView("office"),
+	})
+	tabs.add(officeTab)
 
-	const logBox = new BoxRenderable(renderer, { id: "logBox", flexDirection: "column" })
-	logScroll.add(logBox)
+	// The content area holds the launcher hero or the activity log, one at a time.
+	const content = new BoxRenderable(renderer, {
+		id: "content",
+		flexGrow: 1,
+		flexDirection: "column",
+		position: "relative",
+		onSizeChange: () => hero.fit(content.height),
+	})
+	main.add(content)
+
+	const hero = createHero(renderer)
+	content.add(hero.node)
+	const log = createActivityLog(renderer)
+	content.add(log.node)
+
+	// The office: a pixel-art room laid over the content area while it is shown.
+	const office = createOfficeView(renderer, { onEffect: handleOfficeEffect })
+	content.add(office.node)
 
 	// The input line — empty at rest (the actions live in the statusline), a busy
-	// spinner while an action runs, a prompt while typing an id/title or confirming
+	// spinner while an action runs, a prompt while typing a title or confirming
 	// a delete.
 	const inputLine = new TextRenderable(renderer, {
 		id: "inputLine",
 		content: "",
-		fg: PURPLE,
+		fg: FG,
 		flexShrink: 0,
+		height: 1,
 		marginTop: 1,
+		wrapMode: "none",
+		selectable: false,
 	})
 	main.add(inputLine)
 
-	// --- log rendering ---------------------------------------------------------
-	let logSeq = 0
-
-	function trimLog(): void {
-		const children = [...logBox.getChildren()]
-		const excess = children.length - MAX_LOG_LINES
-		for (let i = 0; i < excess; i++) children[i]?.destroy()
-	}
-
-	/** Pin the log to its newest line — after layout, so scrollHeight is current. */
-	function scrollLogToEnd(): void {
-		setTimeout(() => {
-			logScroll.scrollTop = logScroll.scrollHeight
-		}, 0)
-	}
-
-	/** Append one entry: store it, and if the current view shows it, render it
-	 * with a short fade-in from the background to its resting ink. */
-	function appendEntry(entry: LogEntry): void {
-		logStore.push(entry)
-		if (logStore.shows(entry, verbose)) {
-			const paint = (alpha: number) => logEntryChunks(entry, { timestamps: verbose, alpha })
-			const text = new TextRenderable(renderer, {
-				id: `log-${logSeq++}`,
-				content: new StyledText(paint(0)),
-			})
-			logBox.add(text)
-			trimLog()
-			scrollLogToEnd()
-			animateOnce(
-				(t) => {
-					try {
-						text.content = new StyledText(paint(t))
-					} catch {}
-				},
-				{ duration: 260 },
-			)
+	// --- header ------------------------------------------------------------------
+	/** The session's title and id, or the launcher. `ink` tints the title (the error flash). */
+	function renderHeader(ink: string = FG): void {
+		const id = orchestrator.sessionId
+		const title = orchestrator.sessionTitle
+		if (!id) {
+			headerTitle.content = new StyledText([fg(FG_MUTED)("launcher")])
+		} else if (title) {
+			headerTitle.content = new StyledText([bold(fg(ink)(title)), fg(FG_DIM)(` · ${id}`)])
+		} else {
+			headerTitle.content = new StyledText([bold(fg(ink)(id))])
 		}
-		// Errors also flash the main frame so they register at the edge of vision.
+	}
+
+	function renderTabs(): void {
+		const tab = (label: string, active: boolean) =>
+			active ? bold(fg(FG)(bg(SURFACE_HI)(label))) : fg(FG_DIM)(label)
+		activityTab.content = new StyledText([
+			tab(verbose ? " activity · all " : " activity ", view === "activity"),
+		])
+		officeTab.content = new StyledText([tab(" office ", view === "office")])
+	}
+
+	/** Show the hero while the launcher has nothing to show; the log otherwise. */
+	function syncContent(): void {
+		const showHero = !orchestrator.hasSession && !verbose
+		const becameHero = showHero && !hero.node.visible
+		hero.node.visible = showHero
+		log.node.visible = !showHero
+		if (becameHero) hero.setRecent(log.store.visible(false, HERO_RECENT_LINES))
+	}
+
+	// --- log ---------------------------------------------------------------------
+	/** Append one entry: store it, and render it if the current view shows it. */
+	function appendEntry(entry: LogEntry): void {
+		log.append(entry, verbose)
+		if (hero.node.visible) hero.setRecent(log.store.visible(false, HERO_RECENT_LINES))
+		// In the office the log is out of sight: warnings and errors echo under the canvas.
+		if (view === "office" && (entry.level === "warn" || entry.level === "error")) {
+			showNotice(entry.text.replace(/^·\s*/, ""), entry.level)
+		}
+		// Errors also flash the header title so they register at the edge of vision.
 		if (entry.level === "error") {
 			animateOnce(
 				(t) => {
-					main.borderColor = mixHex(PURPLE_BRIGHT, PURPLE, t)
+					try {
+						renderHeader(mixHex(DANGER, FG, t))
+					} catch {}
 				},
 				{ duration: 500 },
 			)
 		}
-	}
-
-	/** Rebuild the whole visible log from the store (used when toggling verbose). */
-	function renderLog(): void {
-		for (const child of [...logBox.getChildren()]) child.destroy()
-		for (const entry of logStore.visible(verbose, MAX_LOG_LINES)) {
-			logBox.add(
-				new TextRenderable(renderer, {
-					id: `log-${logSeq++}`,
-					content: new StyledText(logEntryChunks(entry, { timestamps: verbose })),
-				}),
-			)
-		}
-		scrollLogToEnd()
 	}
 
 	function appendLog(message: string, level: "info" | "warn" | "error" = "info"): void {
@@ -340,9 +291,10 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 
 	function toggleVerbose(): void {
 		verbose = !verbose
-		main.title = verbose ? " activity · everything " : " activity "
 		appendUser(verbose ? "verbose on" : "verbose off")
-		renderLog()
+		log.render(verbose)
+		renderTabs()
+		syncContent()
 	}
 
 	// --- busy spinner ------------------------------------------------------------
@@ -374,202 +326,74 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	}
 
 	// --- statusline: one borderless strip of clickable commands -------------------
-	const statusBar = new BoxRenderable(renderer, {
-		id: "statusBar",
-		flexDirection: "row",
-		flexShrink: 0,
-		marginTop: 1,
-		paddingLeft: 1,
-		paddingRight: 1,
-		backgroundColor: TRACK_BG,
-	})
-	root.add(statusBar)
+	const statusBar = createStatusBar(renderer)
+	root.add(statusBar.node)
 
-	const commands = new Map<string, { text: TextRenderable; full: string; short: string }>()
-	function makeCommand(id: string, full: string, short: string, onClick: () => void): void {
-		const text = new TextRenderable(renderer, {
-			id: `cmd-${id}`,
-			content: full,
-			fg: PURPLE,
-			marginRight: 3,
-			onMouseDown: () => onClick(),
-		})
-		statusBar.add(text)
-		commands.set(id, { text, full, short })
+	/** The tail of a line being typed, so a long one scrolls and the cursor stays in view. */
+	function typedTail(text: string, lead: string): string {
+		const room = inputLine.width - lead.length - 1
+		return room > 1 && text.length > room ? `…${text.slice(1 - room)}` : text
 	}
 
-	/** Micro-flash the statusline label of the command that just fired. */
-	function flashCommand(id: string): void {
-		const cmd = commands.get(id)
-		if (!cmd) return
-		animateOnce(
-			(t) => {
-				try {
-					cmd.text.fg = mixHex(PURPLE_BRIGHT, PURPLE, t)
-				} catch {}
-			},
-			{ duration: 350 },
-		)
+	/** Echo a warning or error under the office canvas for a few seconds. */
+	function showNotice(text: string, level: "warn" | "error"): void {
+		notice = { text, level }
+		clearTimeout(noticeTimer)
+		noticeTimer = setTimeout(() => {
+			notice = undefined
+			noticeTimer = undefined
+			redrawInput()
+		}, NOTICE_MS)
+		redrawInput()
 	}
 
 	function redrawInput(): void {
-		const purple = fg(PURPLE)
-		const hint = (t: string) => dim(purple(t))
-		if (mode === "open" || mode === "delete") {
-			const verb = mode === "open" ? "open" : "delete"
+		const prompt = fg(ACCENT)
+		const hint = fg(FG_DIM)
+		if (mode === "rename" || mode === "prompt") {
+			const lead = mode === "rename" ? "rename › " : `prompt ${promptTarget} › `
 			inputLine.content = new StyledText([
-				purple(`${verb} session › ${buffer}▏`),
-				hint("   (type an id or click a session · Esc cancels)"),
-			])
-			return
-		}
-		if (mode === "rename") {
-			inputLine.content = new StyledText([
-				purple(`rename › ${buffer}▏`),
-				hint("   (Enter saves · Esc cancels)"),
+				prompt(lead),
+				fg(FG)(`${typedTail(buffer, lead)}▏`),
+				hint(
+					mode === "rename" ? "   (Enter saves · Esc cancels)" : "   (Enter sends · Esc cancels)",
+				),
 			])
 			return
 		}
 		if (mode === "confirmDelete") {
 			inputLine.content = new StyledText([
-				purple(`delete "${pendingDelete}"? › `),
-				bold(purple("y / n")),
+				prompt(`delete "${pendingDelete}"? › `),
+				bold(prompt("y / n")),
 				hint("   (Esc cancels)"),
 			])
 			return
 		}
+		if (mode === "confirmKill") {
+			inputLine.content = new StyledText([
+				prompt(`dismiss "${pendingKill}"? › `),
+				bold(prompt("y / n")),
+				hint("   (ends its shell for good · Esc cancels)"),
+			])
+			return
+		}
 		if (busyCount > 0) {
-			inputLine.content = new StyledText([dim(purple(`${spinFrame} ${busyLabel}…`))])
+			inputLine.content = new StyledText([fg(FG_MUTED)(`${spinFrame} ${busyLabel}…`)])
+			return
+		}
+		if (view === "office" && notice) {
+			const ink = notice.level === "error" ? DANGER : WARN
+			inputLine.content = new StyledText([fg(ink)(`› ${notice.text}`)])
 			return
 		}
 		inputLine.content = ""
 	}
 
-	const loadSessions = makeSessionLoader()
-	const rowRegistry = new Map<
-		string,
-		{ text: TextRenderable; state: SessionState; mtimeMs: number; rel: string }
-	>()
-	let lastSignature = ""
-
-	// The live session is marked by a light band sweeping across its heading,
-	// looping for as long as a session is open — the same pass the logo plays.
-	let liveSweep: number | null = null
-	let stopLiveSweep: (() => void) | undefined
-	const LIVE_SWEEP_SPAN = 24
-
-	function repaintLiveRow(): void {
-		const id = orchestrator.sessionId
-		if (!id) return
-		const entry = rowRegistry.get(id)
-		if (!entry) return
-		try {
-			entry.text.content = new StyledText(sessionChunks(entry.state, true, liveSweep, agentStatus))
-		} catch {}
-	}
-
-	/** Start/stop the looping heading sweep to match whether a session is open.
-	 * Each 5s loop plays one ~1.2s pass, then the heading rests. */
-	function syncLiveSweep(): void {
-		if (orchestrator.hasSession && !stopLiveSweep) {
-			const PASS = 0.24
-			stopLiveSweep = sweepLoop((t) => {
-				const next = t < PASS ? -3 + (t / PASS) * (LIVE_SWEEP_SPAN + 6) : null
-				if (next === null && liveSweep === null) return
-				liveSweep = next
-				repaintLiveRow()
-			}, 5000)
-		} else if (!orchestrator.hasSession && stopLiveSweep) {
-			stopLiveSweep()
-			stopLiveSweep = undefined
-			liveSweep = null
-		}
-	}
-
-	function renderHeaderInfo(sessionCount: number): void {
-		const parts: string[] = [`${sessionCount} session${sessionCount === 1 ? "" : "s"}`]
-		if (orchestrator.hasSession) {
-			const n = orchestrator.paneList.length
-			parts.push(`${n} pane${n === 1 ? "" : "s"}`)
-		}
-		headerInfo.content = new StyledText([dim(fg(PURPLE)(parts.join(" · ")))])
-	}
-
-	function renderSessions(): void {
-		try {
-			const sessions = loadSessions()
-			renderHeaderInfo(sessions.length)
-			const signature = sessions
-				.map((s) => `${s.state.id}:${s.state.id === orchestrator.sessionId ? 1 : 0}`)
-				.join("|")
-
-			// Same set of rows → refresh only rows whose file changed or whose relative
-			// time rolled over, without destroying and rebuilding every renderable.
-			if (signature === lastSignature && rowRegistry.size > 0) {
-				for (const s of sessions) {
-					const entry = rowRegistry.get(s.state.id)
-					if (!entry) continue
-					const rel = relativeTime(s.state.updatedAt)
-					entry.state = s.state
-					if (entry.mtimeMs === s.mtimeMs && entry.rel === rel) continue
-					const live = s.state.id === orchestrator.sessionId
-					entry.text.content = new StyledText(
-						sessionChunks(s.state, live, live ? liveSweep : null, agentStatus),
-					)
-					entry.mtimeMs = s.mtimeMs
-					entry.rel = rel
-				}
-				return
-			}
-			lastSignature = signature
-
-			const savedScroll = scroll.scrollTop
-			for (const child of [...listBox.getChildren()]) child.destroy()
-			rowRegistry.clear()
-
-			if (sessions.length === 0) {
-				const hint = orchestrator.hasSession ? "starting…" : "no saved sessions — press n"
-				listBox.add(
-					new TextRenderable(renderer, {
-						id: "empty",
-						content: new StyledText([dim(fg(PURPLE)(hint))]),
-					}),
-				)
-				return
-			}
-			for (const s of sessions) {
-				const live = s.state.id === orchestrator.sessionId
-				const row = new BoxRenderable(renderer, {
-					id: `row-${s.state.id}`,
-					flexDirection: "column",
-					flexShrink: 0,
-					marginBottom: 1,
-					// Left-click opens a session; right-click (or a click in delete mode)
-					// arms the delete confirmation for it.
-					onMouseDown: (event) => {
-						if (event.button === 2 || mode === "delete") armDelete(s.state.id)
-						else void doOpen(s.state.id)
-					},
-				})
-				const text = new TextRenderable(renderer, {
-					id: `rowtxt-${s.state.id}`,
-					content: new StyledText(
-						sessionChunks(s.state, live, live ? liveSweep : null, agentStatus),
-					),
-				})
-				row.add(text)
-				listBox.add(row)
-				rowRegistry.set(s.state.id, {
-					text,
-					state: s.state,
-					mtimeMs: s.mtimeMs,
-					rel: relativeTime(s.state.updatedAt),
-				})
-			}
-			scroll.scrollTop = savedScroll
-		} catch {
-			appendLog("session list error", "error")
-		}
+	// --- sidebar refresh ------------------------------------------------------------
+	function refreshAll(): void {
+		sidebar.refresh()
+		renderHeader()
+		syncContent()
 	}
 
 	let renderTimer: ReturnType<typeof setTimeout> | undefined
@@ -577,49 +401,70 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		if (renderTimer) return
 		renderTimer = setTimeout(() => {
 			renderTimer = undefined
-			renderSessions()
+			refreshAll()
 		}, 50)
 	}
 
 	// --- responsive layout ---------------------------------------------------
 	// People resize the command window; keep the layout legible at any size.
-	// Wide: sidebar beside the main area, ASCII logo up top. Narrow: stacked,
-	// one-line logo. Tight heights drop padding, then the statusline (its keys
-	// keep working), then the header.
+	// Wide: sidebar beside the main area. Narrow: stacked above it. Tight heights
+	// drop padding, then the wordmark, then the statusline (its keys keep working).
+
+	// Where the sidebar slides from and to when the office replaces it: its size along that axis
+	// (width beside the main area, height above it) and the main area's left margin.
+	let slide = { stacked: false, full: SIDEBAR_WIDE, margin: 2 }
+	// The padding the activity view keeps around everything.
+	let activityPad = 1
 	let compactBar: boolean | undefined
 	function applyLayout(width: number, height: number): void {
 		const narrow = width < NARROW_COLS
 		const tight = height < 14 || width < 40
-		root.padding = tight ? 0 : 1
+		const pad = tight ? 0 : 1
+		activityPad = pad
+		// The office has no sidebar and no padding: the room takes the whole window.
+		const inOffice = view === "office"
+		root.padding = inOffice ? 0 : pad
 		body.flexDirection = narrow ? "column" : "row"
+
+		let sidebarWidth: number | "100%"
+		let sidebarHeight: number | "auto"
 		if (narrow) {
-			sidebar.width = "100%"
-			sidebar.height = Math.max(7, Math.floor(height * 0.35))
+			sidebarWidth = "100%"
+			sidebarHeight = Math.max(7, Math.floor(height * 0.35))
+			slide = { stacked: true, full: sidebarHeight, margin: 0 }
 			main.marginLeft = 0
-			main.marginTop = 1
+			main.marginTop = inOffice ? 0 : 1
 		} else {
-			sidebar.width = width < 92 ? SIDEBAR_MEDIUM : SIDEBAR_WIDE
-			sidebar.height = "auto"
-			main.marginLeft = 1
+			sidebarWidth = width < WIDE_COLS ? SIDEBAR_MEDIUM : SIDEBAR_WIDE
+			sidebarHeight = "auto"
+			slide = { stacked: false, full: sidebarWidth, margin: 2 }
+			main.marginLeft = inOffice ? 0 : 2
 			main.marginTop = 0
 		}
-		brandStrip.visible = height >= LOGO_MIN_ROWS
-		headerInfo.visible = width >= 44
-		statusBar.visible = height >= 12
+
+		// The sidebar picks its wordmark cut from the columns it ends up with.
+		sidebar.setLayout({
+			width: sidebarWidth,
+			height: sidebarHeight,
+			columns: typeof sidebarWidth === "number" ? sidebarWidth : width - 2 * pad,
+			wordmark: height >= LOGO_MIN_ROWS,
+		})
+		sidebar.node.visible = !inOffice
+		header.paddingX = inOffice ? OFFICE_GUTTER : 0
+
+		tabs.visible = width >= TABS_MIN_COLS
+		statusBar.node.visible = height >= 12
 		const compact = width < COMPACT_BAR_COLS
 		if (compact !== compactBar) {
 			compactBar = compact
-			for (const cmd of commands.values()) {
-				cmd.text.content = compact ? cmd.short : cmd.full
-				cmd.text.marginRight = compact ? 2 : 3
-			}
+			statusBar.setCompact(compact)
 		}
 	}
 
 	let resizeLogTimer: ReturnType<typeof setTimeout> | undefined
 	renderer.on("resize", (width: number, height: number) => {
 		applyLayout(width, height)
-		if (resizeLogTimer) clearTimeout(resizeLogTimer)
+		clearTimeout(resizeLogTimer)
 		resizeLogTimer = setTimeout(() => {
 			resizeLogTimer = undefined
 			appendEvent(`resized to ${renderer.terminalWidth}×${renderer.terminalHeight}`)
@@ -637,7 +482,7 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		appendUser("new session")
 		// newSession() closes any current session first (single atomic action).
 		await busy("new session", orchestrator.newSession(seed))
-			.then(() => logoSweep())
+			.then(() => sidebar.playSweep())
 			.catch(() => {})
 	}
 
@@ -654,8 +499,15 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		// openSession() is the single shared restore action: it closes whatever's
 		// open and restores the requested session in one step.
 		await busy("opening session", orchestrator.openSession(trimmed))
-			.then(() => logoSweep())
+			.then(() => sidebar.playSweep())
 			.catch(() => {})
+	}
+
+	/** Open the highlighted session. */
+	function openSelected(): void {
+		const id = sidebar.selected()
+		if (id) void doOpen(id)
+		else appendUser("no session selected", "warn")
 	}
 
 	/** Stage a delete: hold the id and switch to a y/n confirmation prompt. */
@@ -671,12 +523,34 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		redrawInput()
 	}
 
+	/** Stage the deletion of the highlighted session. */
+	function deleteSelected(): void {
+		const id = sidebar.selected()
+		if (!id) {
+			appendUser("no session selected", "warn")
+			return
+		}
+		statusBar.flash("d")
+		armDelete(id)
+	}
+
 	async function doDelete(id: string): Promise<void> {
 		const trimmed = id.trim()
 		resetMode()
 		if (!trimmed) return
 		appendUser(`delete ${trimmed}`)
 		await busy("deleting", orchestrator.deleteSavedSession(trimmed)).catch(() => {})
+	}
+
+	function enterRename(): void {
+		if (!orchestrator.hasSession) {
+			appendUser("no session to rename", "warn")
+			return
+		}
+		statusBar.flash("r")
+		mode = "rename"
+		buffer = ""
+		redrawInput()
 	}
 
 	function doRename(title: string): void {
@@ -696,38 +570,260 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		void busy("closing session", orchestrator.closeSessionAction()).catch(() => {})
 	}
 
-	function enterMode(next: "open" | "delete" | "rename"): void {
-		if (next === "rename" && !orchestrator.hasSession) {
-			appendUser("no session to rename", "warn")
+	// --- the office ------------------------------------------------------------------
+	/** What the office shows for each pane right now. */
+	function officeInputs(): ActorInput[] {
+		return orchestrator.paneList.map((p) => {
+			const reported = agentStatus.get(p.id)
+			return {
+				id: p.id,
+				color: p.color,
+				activity: activity.get(p.id),
+				status: reported?.status,
+				task: reported?.task,
+			}
+		})
+	}
+
+	function syncOffice(): void {
+		if (view === "office") office.sync(officeInputs())
+	}
+
+	/** Slide the sidebar (and the margin beside it) between shown (0) and gone (1). */
+	function slideSidebar(gone: number): void {
+		const keep = 1 - gone
+		const size = Math.round(slide.full * keep)
+		if (slide.stacked) sidebar.node.height = size
+		else sidebar.node.width = size
+		main.marginLeft = Math.round(slide.margin * keep)
+		sidebar.node.visible = gone < 1
+	}
+
+	function fadeContent(opacity: number): void {
+		hero.node.opacity = opacity
+		log.node.opacity = opacity
+	}
+
+	function enterOffice(): void {
+		if (!orchestrator.hasSession) {
+			appendUser("open a session to enter the office", "warn")
 			return
 		}
-		flashCommand(next === "open" ? "s" : next === "delete" ? "d" : "r")
-		mode = next
+		transitioning = true
+		view = "office"
+		renderTabs()
+		const { stations, pairPrompt, warning } = loadStations(join(ordoDir(), "office.json"))
+		if (warning) appendLog(warning, "warn")
+		office.show(stations, pairPrompt)
+		office.sync(officeInputs())
+		office.setReveal(0)
+		root.padding = 0
+		header.paddingX = OFFICE_GUTTER
+		// what the sidebar holds is clipped to it while it slides away
+		sidebar.node.overflow = "hidden"
+		animateOnce(
+			(t) => {
+				try {
+					slideSidebar(Math.min(1, t / 0.6))
+					fadeContent(1 - Math.min(1, t / 0.35))
+					office.node.visible = t >= 0.35
+					office.setReveal(Math.max(0, (t - 0.35) / 0.65))
+				} catch {}
+			},
+			{
+				duration: ENTER_MS,
+				ease: "inOutSine",
+				onDone: () => {
+					transitioning = false
+					statusBar.setCommands(officeCommands)
+					syncOffice()
+					// the session may have ended while the room was dissolving in
+					if (!orchestrator.hasSession) setView("activity")
+				},
+			},
+		)
+	}
+
+	function leaveOffice(): void {
+		transitioning = true
+		view = "activity"
+		renderTabs()
+		animateOnce(
+			(t) => {
+				try {
+					office.setReveal(1 - Math.min(1, t / 0.5))
+					// once the room has dissolved, the content under it fades back in
+					office.node.visible = t < 0.5
+					if (t >= 0.4) {
+						root.padding = activityPad
+						header.paddingX = 0
+						slideSidebar(1 - Math.min(1, (t - 0.4) / 0.6))
+					}
+					fadeContent(Math.max(0, (t - 0.5) / 0.5))
+				} catch {}
+			},
+			{
+				duration: EXIT_MS,
+				ease: "inOutSine",
+				onDone: () => {
+					office.hide()
+					office.node.visible = false
+					sidebar.node.overflow = "visible"
+					applyLayout(renderer.terminalWidth, renderer.terminalHeight)
+					transitioning = false
+					statusBar.setCommands(activityCommands)
+					syncContent()
+				},
+			},
+		)
+	}
+
+	/** Switch the main area between the activity log and the office. */
+	function setView(next: View): void {
+		if (transitioning || next === view) return
+		if (next === "office") enterOffice()
+		else leaveOffice()
+	}
+
+	/** Stage a dismissal: hold the pane and switch to a y/n confirmation prompt. */
+	function armKill(id: string): void {
+		pendingKill = id
+		mode = "confirmKill"
 		buffer = ""
+		statusBar.flash("x")
 		redrawInput()
 	}
 
-	makeCommand("n", "n new", "n new", () => void doNew())
-	makeCommand("a", "a add pane", "a add", () => void doAdd())
-	makeCommand("s", "s open", "s open", () => enterMode("open"))
-	makeCommand("c", "c close", "c close", () => doClose())
-	makeCommand("r", "r rename", "r ren", () => enterMode("rename"))
-	makeCommand("d", "d delete", "d del", () => enterMode("delete"))
-	makeCommand("v", "v verbose", "v all", () => {
-		flashCommand("v")
-		toggleVerbose()
-	})
-	makeCommand("q", "q quit", "q quit", () => void shutdown())
+	/** Start typing a prompt for one pane's CLI. */
+	function beginPrompt(id: string): void {
+		promptTarget = id
+		mode = "prompt"
+		buffer = ""
+		statusBar.flash("p")
+		redrawInput()
+	}
+
+	function doInterrupt(id: string): void {
+		appendUser(`interrupt ${id}`)
+		void orchestrator.interruptPane(id)
+	}
+
+	function doPrompt(id: string, text: string, label = `prompt ${id}`): void {
+		appendUser(label)
+		void orchestrator.promptPane(id, text)
+	}
+
+	function doKill(id: string): void {
+		appendUser(`dismiss ${id}`)
+		office.leave(id)
+		void busy("dismissing", orchestrator.killPane(id)).catch(() => {})
+	}
+
+	/** Carry out what the user did in the office (a drop, a double click, a station key). */
+	function handleOfficeEffect(effect: OfficeEffect | null): void {
+		if (!effect) return
+		// a prompt or a confirmation in progress would be lost
+		if ((effect.type === "dismiss" || effect.type === "ask") && mode !== "none") {
+			appendUser("finish the current input first (Esc cancels it)", "warn")
+			return
+		}
+		switch (effect.type) {
+			case "dismiss":
+				armKill(effect.pane)
+				break
+			case "ask":
+				beginPrompt(effect.pane)
+				break
+			case "interrupt":
+				doInterrupt(effect.pane)
+				break
+			case "prompt":
+				doPrompt(effect.pane, effect.text, `${effect.station} → ${effect.pane}`)
+				break
+			case "focus":
+				orchestrator.focusPane(effect.pane)
+				break
+			case "board":
+				office.toggleBoard()
+				break
+			case "refuse":
+				appendUser(effect.message, "warn")
+				break
+		}
+	}
+
+	/** Run a key through the reducer as if it had been pressed: the clickable chips share the keys' behaviour. */
+	function press(key: KeyLike): void {
+		applyInput(handleKey(snapshot(), key))
+	}
+
+	const activityCommands: StatusCommand[] = [
+		{ id: "n", key: "n", label: "new", onClick: () => void doNew() },
+		{ id: "a", key: "a", label: "add pane", short: "add", onClick: () => void doAdd() },
+		{ id: "open", key: "↵", label: "open", onClick: openSelected },
+		{ id: "c", key: "c", label: "close", onClick: doClose },
+		{ id: "r", key: "r", label: "rename", short: "ren", onClick: enterRename },
+		{ id: "d", key: "d", label: "delete", short: "del", onClick: deleteSelected },
+		{ id: "o", key: "o", label: "office", onClick: () => setView("office") },
+		{
+			id: "v",
+			key: "v",
+			label: "verbose",
+			short: "all",
+			onClick: () => {
+				statusBar.flash("v")
+				toggleVerbose()
+			},
+		},
+		{ id: "q", key: "q", label: "quit", onClick: () => void shutdown() },
+	]
+
+	const officeCommands: StatusCommand[] = [
+		{
+			id: "select",
+			key: "←→",
+			label: "select",
+			short: "sel",
+			onClick: () => press({ name: "right" }),
+		},
+		{ id: "focus", key: "↵", label: "focus", onClick: () => press({ name: "return" }) },
+		{
+			id: "station",
+			key: "1-9",
+			label: "station",
+			short: "go",
+			onClick: () =>
+				appendUser("select an agent (←/→ or click), then press 1-9 — or drag it onto a station"),
+		},
+		{ id: "p", key: "p", label: "prompt", short: "ask", onClick: () => press({ sequence: "p" }) },
+		{
+			id: "i",
+			key: "i",
+			label: "interrupt",
+			short: "stop",
+			onClick: () => press({ sequence: "i" }),
+		},
+		{ id: "x", key: "x", label: "dismiss", short: "end", onClick: () => press({ sequence: "x" }) },
+		{ id: "b", key: "b", label: "board", onClick: () => press({ sequence: "b" }) },
+		{ id: "a", key: "a", label: "add pane", short: "add", onClick: () => press({ sequence: "a" }) },
+		{ id: "o", key: "o", label: "back", onClick: () => press({ sequence: "o" }) },
+		{ id: "q", key: "q", label: "quit", onClick: () => press({ sequence: "q" }) },
+	]
+
+	statusBar.setCommands(activityCommands)
 
 	orchestrator.on((e) => {
 		if (e.type === "panes-changed") {
 			appendEvent("panes changed")
-			for (const id of [...agentStatus.keys()]) {
-				if (!orchestrator.paneList.some((p) => p.id === id)) agentStatus.delete(id)
-			}
+			const ids = new Set(orchestrator.paneList.map((p) => p.id))
+			for (const id of [...agentStatus.keys()]) if (!ids.has(id)) agentStatus.delete(id)
+			for (const id of [...activity.keys()]) if (!ids.has(id)) activity.delete(id)
 			scheduleRender()
 			redrawInput()
-			syncLiveSweep()
+			sidebar.syncLiveSweep()
+			syncOffice()
+			// the session ended while the office was showing
+			if (view === "office" && !orchestrator.hasSession) setView("activity")
 		} else if (e.type === "log") {
 			// Every orchestrator event lands in the log store.
 			appendLog(e.message, e.level)
@@ -741,6 +837,7 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 				to: e.to,
 				color: e.color,
 			})
+			if (view === "office") office.message(e.from, e.to)
 		} else if (e.type === "status") {
 			agentStatus.set(e.pane, { status: e.status, task: e.task })
 			appendEntry({
@@ -754,7 +851,12 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 			})
 			// The sidebar shows each live pane's latest status after its name. Status
 			// events don't touch the session file, so repaint the live row directly.
-			repaintLiveRow()
+			sidebar.repaintLive()
+			syncOffice()
+		} else if (e.type === "activity") {
+			activity.set(e.pane, e.activity)
+			sidebar.repaintLive()
+			syncOffice()
 		}
 	})
 
@@ -769,11 +871,12 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	async function shutdown(): Promise<void> {
 		if (shuttingDown) return
 		shuttingDown = true
-		if (refresh) clearInterval(refresh)
-		if (renderTimer) clearTimeout(renderTimer)
-		if (resizeLogTimer) clearTimeout(resizeLogTimer)
+		clearInterval(refresh)
+		clearTimeout(renderTimer)
+		clearTimeout(resizeLogTimer)
+		clearTimeout(noticeTimer)
 		stopSpin?.()
-		stopLiveSweep?.()
+		sidebar.dispose()
 		try {
 			await orchestrator.shutdown()
 		} catch {}
@@ -795,12 +898,13 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		}
 	}
 	process.on("uncaughtException", (err) => {
-		console.error(err)
+		logLauncherError(err)
 		void shutdown()
 	})
+	// A stray rejection is recorded but must not close the command center (and with
+	// it every pane window).
 	process.on("unhandledRejection", (err) => {
-		console.error(err)
-		void shutdown()
+		logLauncherError(err)
 	})
 	process.on("exit", () => {
 		try {
@@ -818,7 +922,13 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		mode,
 		buffer,
 		pendingDelete,
+		pendingKill,
+		promptTarget,
 		hasSession: orchestrator.hasSession,
+		view,
+		selectedSession: sidebar.selected(),
+		// The activity view has no pane selection; the office does.
+		selectedPane: view === "office" ? office.selected() : "",
 	})
 
 	function dispatch(action: InputAction): void {
@@ -827,7 +937,14 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 				void shutdown()
 				break
 			case "scroll":
-				scroll.scrollBy(action.by)
+				log.scrollBy(action.by)
+				break
+			case "selectSession":
+				sidebar.move(action.delta)
+				break
+			case "view":
+				statusBar.flash("o")
+				setView(action.view)
 				break
 			case "focusNext":
 				appendUser("focus → next pane")
@@ -838,22 +955,23 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 				orchestrator.focusPrev()
 				break
 			case "new":
-				flashCommand("n")
+				statusBar.flash("n")
 				void doNew()
 				break
 			case "add":
-				flashCommand("a")
+				statusBar.flash("a")
 				void doAdd()
 				break
 			case "close":
-				flashCommand("c")
+				statusBar.flash("c")
 				doClose()
 				break
 			case "toggleLog":
-				flashCommand("v")
+				statusBar.flash("v")
 				toggleVerbose()
 				break
 			case "open":
+				statusBar.flash("open")
 				void doOpen(action.id)
 				break
 			case "delete":
@@ -861,6 +979,33 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 				break
 			case "rename":
 				doRename(action.title)
+				break
+			case "selectPane":
+				office.selectStep(action.delta)
+				break
+			case "focusPane":
+				statusBar.flash("focus")
+				orchestrator.focusPane(action.id)
+				break
+			case "station":
+				statusBar.flash("station")
+				handleOfficeEffect(office.station(action.index))
+				break
+			case "interruptPane":
+				statusBar.flash("i")
+				doInterrupt(action.id)
+				break
+			case "promptPane":
+				redrawInput()
+				doPrompt(action.id, action.text.trim())
+				break
+			case "killPane":
+				redrawInput()
+				doKill(action.id)
+				break
+			case "toggleBoard":
+				statusBar.flash("b")
+				office.toggleBoard()
 				break
 			case "status":
 				appendUser(action.message, "warn")
@@ -878,8 +1023,9 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		mode = result.state.mode
 		buffer = result.state.buffer
 		pendingDelete = result.state.pendingDelete
-		if (entering && (mode === "open" || mode === "delete" || mode === "rename"))
-			flashCommand(mode === "open" ? "s" : mode === "delete" ? "d" : "r")
+		pendingKill = result.state.pendingKill
+		promptTarget = result.state.promptTarget
+		if (entering) statusBar.flash(MODE_FLASH[mode] ?? "")
 		dispatch(result.action)
 	}
 
@@ -889,13 +1035,14 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	)
 
 	applyLayout(renderer.terminalWidth, renderer.terminalHeight)
-	renderSessions()
+	renderTabs()
+	refreshAll()
 	redrawInput()
 	renderer.start()
-	logoIntro()
+	sidebar.playIntro()
 
 	// Keep relative times current and pick up the live session's continuous saves.
-	refresh = setInterval(renderSessions, 2000)
+	refresh = setInterval(refreshAll, 2000)
 
 	// restore opens that session at its saved geometry, new starts a fresh one.
 	// Otherwise this window stays a launcher — size its (session-less) command
