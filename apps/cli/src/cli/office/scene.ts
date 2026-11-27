@@ -143,7 +143,8 @@ export const SLEEP_AFTER_MS = 60_000
 export const MONITOR_BLINK_MS = 300
 export const THINK_DOT_MS = 300
 export const WAITING_BLINK_MS = 400
-export const NOTE_BLINK_MS = 500
+/** The board shows four agents' tasks at a time and turns the page this often. */
+export const BOARD_PAGE_MS = 4000
 
 const BOARD_STAY_MS = 2500
 const STATION_STAY_MS = 1500
@@ -208,8 +209,9 @@ export function layoutOffice(
 	const door: Rect | null = doorStation ? { x: w - 12, y: 0, w: 10, h: WALL_H } : null
 	let board: Rect | null = null
 	if (boardStation) {
-		const bw = evenDown(clamp(Math.floor(w * 0.36), 22, 56))
-		board = { x: evenDown(Math.floor((w - bw) / 2)), y: 2, w: bw, h: 8 }
+		const bw = evenDown(clamp(Math.floor(w * 0.4), 22, 64))
+		// the full wall height: four lines of tasks in text, plus its chip on the bottom edge
+		board = { x: evenDown(Math.floor((w - bw) / 2)), y: 0, w: bw, h: WALL_H }
 	}
 	const poster: Rect = { x: 2, y: 2, w: 8, h: 8 }
 
@@ -668,10 +670,8 @@ function clockTicked(state: OfficeState, prev: number): boolean {
 		if (bubble !== bubbleFor(a, prev)) return true
 		if (bubble === "thinking" && crossed(prev, next, THINK_DOT_MS)) return true
 		if (bubble === "waiting" && crossed(prev, next, WAITING_BLINK_MS)) return true
-		if (board && crossed(prev, next, NOTE_BLINK_MS) && a.todos.some((t) => t.state === "active")) {
-			return true
-		}
 	}
+	if (board && state.actors.length > 4 && crossed(prev, next, BOARD_PAGE_MS)) return true
 	return false
 }
 

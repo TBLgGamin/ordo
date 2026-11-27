@@ -4,6 +4,7 @@ import { defaultOfficeTheme, drawOffice, officeLabels } from "../src/cli/office/
 import { pointer } from "../src/cli/office/pointer"
 import {
 	type ActorInput,
+	BOARD_PAGE_MS,
 	createOffice,
 	layoutOffice,
 	leave,
@@ -11,6 +12,7 @@ import {
 	sendToStation,
 	stepOffice,
 	syncActors,
+	WALL_H,
 } from "../src/cli/office/scene"
 import {
 	artPalette,
@@ -134,7 +136,7 @@ describe("drawOffice", () => {
 		const { state, canvas } = stage([{ id: "a", activity: activity("thinking") }])
 		drawOffice(state, canvas, theme)
 		const { board, door } = state.layout
-		expect(at(canvas, (board?.x ?? 0) + 4, (board?.y ?? 0) + 4)).toBe(0xd9d9d9)
+		expect(at(canvas, (board?.x ?? 0) + 4, (board?.y ?? 0) + 4)).toBe(0x1f2b26)
 		expect(at(canvas, (door?.x ?? 0) + 2, (door?.y ?? 0) + 4)).toBe(0x5b4636)
 		const room = new Set([theme.floorA, theme.floorB, theme.wall, theme.skirting])
 		for (const slot of state.layout.stations) {
@@ -210,38 +212,50 @@ describe("drawOffice", () => {
 		expect(at(canvas, (cb?.x ?? 0) + 12, (cb?.y ?? 0) + 9)).not.toBe(0x00ff00)
 	})
 
-	test("the board carries a note per todo: faded when done, flashing when active", () => {
+	test("the board lists each agent's current task in chalk, with its todo progress", () => {
 		const todos = [
-			{ id: "1", text: "a", state: "done" as const },
-			{ id: "2", text: "b", state: "active" as const },
-			{ id: "3", text: "c", state: "pending" as const },
+			{ id: "1", text: "write the parser", state: "done" as const },
+			{ id: "2", text: "fix the login redirect", state: "active" as const },
+			{ id: "3", text: "update the docs", state: "pending" as const },
 		]
-		const { state, canvas } = stage([
-			{ id: "a", color: "#ff0000", activity: activity("thinking", { todos }) },
+		const { state } = stage([
+			{ id: "castor", color: "#ff0000", activity: activity("thinking", { todos }) },
+			{ id: "pollux", activity: activity("thinking"), task: "ship it" },
+			{ id: "vega", activity: activity("thinking") },
 		])
 		const board = state.layout.board
-		const note = (i: number) => at(canvas, (board?.x ?? 0) + 1 + i * 3, (board?.y ?? 0) + 1)
-		drawOffice(state, canvas, theme)
-		const done = note(0)
-		expect(done).not.toBe(0xff0000)
-		expect(done).not.toBe(0xd9d9d9)
-		expect(note(2)).toBe(0xff0000)
-		const active = new Set<number | undefined>()
-		for (let i = 0; i < 12; i++) {
-			stepOffice(state, 100)
-			drawOffice(state, canvas, theme)
-			active.add(note(1))
-		}
-		expect(active).toEqual(new Set([0xff0000, 0xffffff]))
+		const labels = officeLabels(state)
+		const row = (y: number) => labels.filter((l) => l.y === y && l.x > (board?.x ?? 0))
+		const first = row((board?.y ?? 0) + 2).map((l) => l.text)
+		expect(first).toHaveLength(3)
+		expect(first[0]).toBe("castor")
+		expect(first[1]?.startsWith("fix the login")).toBe(true)
+		expect(first[2]).toBe(" 1/3")
+		expect(row((board?.y ?? 0) + 2)[0]?.color).toBe(0xff0000)
+		// a reported task without todos still makes a line; an agent with neither does not
+		expect(row((board?.y ?? 0) + 4).map((l) => l.text)).toEqual(["pollux", "ship it"])
+		expect(labels.some((l) => l.text === "vega" && l.y < WALL_H)).toBe(false)
 	})
 
-	test("a task without todos still gets a note", () => {
-		const { state, canvas } = stage([
-			{ id: "a", color: "#ff0000", activity: activity("thinking"), task: "ship it" },
-		])
-		drawOffice(state, canvas, theme)
-		const board = state.layout.board
-		expect(at(canvas, (board?.x ?? 0) + 1, (board?.y ?? 0) + 1)).toBe(0xff0000)
+	test("an empty board says so; more than four agents page through", () => {
+		const quiet = stage([{ id: "a", activity: activity("thinking") }]).state
+		expect(officeLabels(quiet).some((l) => l.text === "no tasks yet")).toBe(true)
+
+		const busy = stage(
+			Array.from({ length: 6 }, (_, i) => ({
+				id: `p${i}`,
+				activity: activity("thinking"),
+				task: `task ${i}`,
+			})),
+		).state
+		const names = () =>
+			officeLabels(busy)
+				.filter((l) => l.y < WALL_H && l.text.startsWith("p"))
+				.map((l) => l.text)
+		expect(names()).toEqual(["p0", "p1", "p2", "p3"])
+		expect(officeLabels(busy).some((l) => l.text === "1/2")).toBe(true)
+		busy.time += BOARD_PAGE_MS
+		expect(names()).toEqual(["p4", "p5"])
 	})
 
 	test("dragging outlines every station, brighter under the pointer, and hangs the agent from it", () => {

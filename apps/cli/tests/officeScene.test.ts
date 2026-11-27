@@ -129,7 +129,8 @@ describe("layoutOffice", () => {
 		// two rows in each side column, then the two wall slots next to the board
 		expect(tiles).toHaveLength(6)
 		const wall = tiles.filter((s) => s.rect.y === 0)
-		expect(wall.map((s) => s.rect.x)).toEqual([12, 82])
+		const board = layout.board ?? { x: 0, y: 0, w: 0, h: 0 }
+		expect(wall.map((s) => s.rect.x)).toEqual([12, board.x + board.w + 2])
 		for (const s of wall)
 			expect(overlaps(s.rect, layout.board ?? { x: 0, y: 0, w: 0, h: 0 })).toBe(false)
 	})

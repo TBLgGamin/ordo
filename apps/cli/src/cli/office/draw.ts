@@ -23,9 +23,9 @@ import {
 	ACTOR_W,
 	type Actor,
 	actorById,
+	BOARD_PAGE_MS,
 	bubbleFor,
 	MONITOR_BLINK_MS,
-	NOTE_BLINK_MS,
 	type OfficeState,
 	type Rect,
 	type StationSlot,
@@ -98,7 +98,10 @@ export interface Label {
 /** Hairline frame colours and furniture woods; the rest of the palette comes from the theme. */
 const FRAME = 0x3a3a3a
 const BEZEL = 0x3d3d3d
-const BOARD_SURFACE = 0xd9d9d9
+const BOARD_FRAME = 0x6b5439
+const CHALKBOARD = 0x1f2b26
+const CHALK = 0xe8e8e8
+const CHALK_DIM = 0x8a9a92
 const DOOR_LEAF = 0x5b4636
 const DESK_TOP = 0x8a6f4d
 const DESK_EDGE = 0xa58a63
@@ -134,36 +137,100 @@ function drawPoster(c: PixelCanvas, r: Rect, theme: OfficeTheme): void {
 	})
 }
 
-/** One 2 × 2 note per todo, in the owner's colour, on the board's two-row grid. */
-function drawNotes(state: OfficeState, c: PixelCanvas, board: Rect): void {
-	const cols = Math.floor((board.w - 2) / 3)
-	const capacity = cols * 2
-	const blink = Math.floor(state.time / NOTE_BLINK_MS) % 2 === 1
-	let n = 0
-	const put = (color: number) => {
-		if (n >= capacity) return
-		const x = board.x + 1 + (n % cols) * 3
-		const y = board.y + 1 + Math.floor(n / cols) * 3
-		fillRect(c, x, y, 2, 2, color)
-		n++
-	}
-	for (const a of state.actors) {
-		if (a.todos.length === 0) {
-			if (a.task !== "") put(a.color)
-			continue
-		}
-		for (const t of a.todos) {
-			if (t.state === "done") put(mixInt(a.color, BOARD_SURFACE, 0.65))
-			else if (t.state === "active") put(blink ? 0xffffff : a.color)
-			else put(a.color)
-		}
-	}
+function drawBoard(c: PixelCanvas, board: Rect): void {
+	fillRect(c, board.x, board.y, board.w, board.h, BOARD_FRAME)
+	fillRect(c, board.x + 1, board.y + 1, board.w - 2, board.h - 2, CHALKBOARD)
 }
 
-function drawBoard(state: OfficeState, c: PixelCanvas, board: Rect): void {
-	fillRect(c, board.x, board.y, board.w, board.h, FRAME)
-	fillRect(c, board.x + 1, board.y + 1, board.w - 2, board.h - 2, BOARD_SURFACE)
-	drawNotes(state, c, board)
+/** What an agent is working on, for the board: its active todo, its reported task, its next todo. */
+function boardTask(a: Actor): string {
+	const active = a.todos.find((t) => t.state === "active")
+	if (active) return active.text
+	if (a.task !== "") return a.task
+	const next = a.todos.find((t) => t.state === "pending")
+	if (next) return next.text
+	return a.todos.length > 0 ? "all done" : ""
+}
+
+/**
+ * The board's text: one chalk line per agent with work to show (name in its colour, the task,
+ * `done/total` right-aligned), four lines at a time, paging every `BOARD_PAGE_MS` when more agents
+ * have tasks than fit.
+ */
+function boardLines(state: OfficeState, board: Rect, theme: OfficeTheme): Label[] {
+	const x = board.x + 1
+	const width = board.w - 2
+	const rows = [board.y + 2, board.y + 4, board.y + 6, board.y + 8]
+	const working = state.actors.filter((a) => a.phase !== "leaving" && boardTask(a) !== "")
+	if (working.length === 0) {
+		const text = truncate("no tasks yet", width)
+		return [
+			{
+				x,
+				y: board.y + 4,
+				width: text.length,
+				text,
+				color: CHALK_DIM,
+				bold: false,
+				bg: CHALKBOARD,
+			},
+		]
+	}
+	const pages = Math.ceil(working.length / rows.length)
+	const page = Math.floor(state.time / BOARD_PAGE_MS) % pages
+	const labels: Label[] = []
+	working.slice(page * rows.length, (page + 1) * rows.length).forEach((a, i) => {
+		const y = rows[i] ?? board.y
+		const done = a.todos.filter((t) => t.state === "done").length
+		const count = a.todos.length > 0 ? ` ${done}/${a.todos.length}` : ""
+		const name = truncate(a.id, Math.min(10, width))
+		const room = width - name.length - 1 - count.length
+		labels.push({
+			x,
+			y,
+			width: name.length,
+			text: name,
+			color: a.color,
+			bold: true,
+			bg: CHALKBOARD,
+		})
+		if (room >= 4) {
+			const task = truncate(boardTask(a).replace(/\s+/g, " "), room)
+			labels.push({
+				x: x + name.length + 1,
+				y,
+				width: task.length,
+				text: task,
+				color: CHALK,
+				bold: false,
+				bg: CHALKBOARD,
+			})
+		}
+		if (count !== "" && room >= 0) {
+			labels.push({
+				x: x + width - count.length,
+				y,
+				width: count.length,
+				text: count,
+				color: done === a.todos.length ? theme.accent : CHALK_DIM,
+				bold: false,
+				bg: CHALKBOARD,
+			})
+		}
+	})
+	if (pages > 1) {
+		const marker = `${page + 1}/${pages}`
+		labels.push({
+			x: board.x + 1,
+			y: board.y + board.h - 2,
+			width: marker.length,
+			text: marker,
+			color: CHALK_DIM,
+			bold: false,
+			bg: BOARD_FRAME,
+		})
+	}
+	return labels
 }
 
 function drawDoor(c: PixelCanvas, door: Rect, theme: OfficeTheme): void {
@@ -318,7 +385,7 @@ export function drawOffice(state: OfficeState, canvas: PixelCanvas, theme: Offic
 	drawFloor(canvas, theme)
 	drawWall(canvas, theme)
 	drawPoster(canvas, layout.poster, theme)
-	if (layout.board) drawBoard(state, canvas, layout.board)
+	if (layout.board) drawBoard(canvas, layout.board)
 	if (layout.door) drawDoor(canvas, layout.door, theme)
 	for (const slot of layout.stations) {
 		if (slot.rect !== layout.board && slot.rect !== layout.door) drawTile(canvas, slot, theme)
@@ -417,15 +484,17 @@ export function officeLabels(
 			bold: false,
 		})
 	}
+	if (layout.board) labels.push(...boardLines(state, layout.board, theme))
 	for (const slot of layout.stations) {
 		const { station, rect, hotkey } = slot
 		const key = station.id === "door" ? "x" : hotkey > 0 ? String(hotkey) : ""
 		const text = truncate(key ? `${key} ${station.label}` : station.label, Math.max(rect.w, 12))
 		const lit = busy.has(station.id)
+		const onBoard = rect === layout.board
 		labels.push({
-			x: rect.x,
-			// the board's chip sits on its bottom edge; everything else just under its slot
-			y: rect === layout.board ? rect.y + rect.h - 2 : rect.y + rect.h,
+			// the board's chip sits on its bottom edge at the right; the rest just under their slot
+			x: onBoard ? rect.x + rect.w - text.length : rect.x,
+			y: onBoard ? rect.y + rect.h - 2 : rect.y + rect.h,
 			width: text.length,
 			text,
 			color: lit ? theme.bg : theme.fg,
