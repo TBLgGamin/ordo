@@ -29,9 +29,10 @@ function activity(kind: ActivityKind, over: Partial<AgentActivity> = {}): AgentA
 }
 
 /**
- * 88 × 44: castor, pollux and a plain shell sit at the top row of desks. Tiles: coffee (left,
- * y 14), tests (right, y 14), megaphone (left, y 28), outbox (right, y 28), review (wall); the
- * board is mid-wall and the door at the right end of it.
+ * 88 × 44: castor, pollux and a plain shell sit at the top row of desks (x 13, 29, 45; y 14).
+ * Tiles: coffee (left, y 14), tests (right, y 14), megaphone (left, y 24), save (right, y 24),
+ * review (left, y 34), lint (right, y 34), docs and plan on the wall (y 2); the board is mid-wall
+ * and the door at the right end of it.
  */
 function stage(stations: readonly Station[] = DEFAULT_STATIONS): OfficeState {
 	const layout = layoutOffice(88, 44, stations, 3)
@@ -90,6 +91,8 @@ function dragTo(
 }
 
 const TESTS_PROMPT = DEFAULT_STATIONS.find((s) => s.id === "tests")?.prompt
+/** A point on pollux's desk, the second of the top row. */
+const POLLUX_DESK = { px: 36, py: 20 }
 
 describe("clicking", () => {
 	test("pressing an agent selects it; pressing the floor clears the selection", () => {
@@ -225,12 +228,27 @@ describe("dragging onto a station", () => {
 
 	test("tiles on the wall are drop targets too", () => {
 		const state = stage()
-		expect(station(state, "review").rect.y).toBe(0)
-		expect(dragTo(state, "castor", middle(state, "review"))).toMatchObject({
+		expect(station(state, "docs").rect.y).toBe(2)
+		expect(dragTo(state, "castor", middle(state, "docs"))).toMatchObject({
 			type: "prompt",
 			pane: "castor",
-			station: "review",
+			station: "docs",
 		})
+		expect(actor(state, "castor").tripStation).toBe("docs")
+	})
+
+	test("dropping on a tile's label, in the row under it, counts as dropping on the tile", () => {
+		const state = stage()
+		for (const id of ["tests", "ship", "docs"]) {
+			const r = station(state, id).rect
+			// both pixel rows of the label's cell row
+			for (const py of [r.y + r.h, r.y + r.h + 1]) {
+				expect(dragTo(state, "castor", { px: r.x + 3, py })).toMatchObject({
+					type: "prompt",
+					station: id,
+				})
+			}
+		}
 	})
 })
 
@@ -246,7 +264,7 @@ describe("dragging elsewhere", () => {
 
 	test("dropping on another agent's desk sends the pair prompt naming both", () => {
 		const state = stage()
-		const effect = dragTo(state, "castor", { px: 44, py: 20 })
+		const effect = dragTo(state, "castor", POLLUX_DESK)
 		expect(effect).toEqual({
 			type: "prompt",
 			pane: "castor",
@@ -258,8 +276,8 @@ describe("dragging elsewhere", () => {
 
 	test("pairing does nothing when it is switched off, and a shell cannot pair", () => {
 		const state = stage()
-		expect(dragTo(state, "castor", { px: 44, py: 20 }, null)).toBeNull()
-		expect(dragTo(state, "sh", { px: 44, py: 20 })).toMatchObject({ type: "refuse" })
+		expect(dragTo(state, "castor", POLLUX_DESK, null)).toBeNull()
+		expect(dragTo(state, "sh", POLLUX_DESK)).toMatchObject({ type: "refuse" })
 	})
 
 	test("an agent dropped on its own desk or an empty one just walks back", () => {
@@ -278,7 +296,7 @@ describe("dragging elsewhere", () => {
 		expect(a.phase).toBe("returning")
 		for (let i = 0; i < 2000 && a.phase !== "home"; i++) stepOffice(state, 16)
 		expect(a.phase).toBe("home")
-		expect([a.x, a.y]).toEqual([37, 14])
+		expect([a.x, a.y]).toEqual([29, 14])
 	})
 
 	test("the dragged agent follows the pointer", () => {
@@ -400,7 +418,7 @@ describe("describeDrop", () => {
 
 	test("names the station and what it will send", () => {
 		expect(whileHolding("castor", (s) => middle(s, "tests"))).toBe(
-			`release on run tests → castor: ${TESTS_PROMPT}`,
+			`release on tests → castor: ${TESTS_PROMPT}`,
 		)
 		expect(whileHolding("castor", (s) => middle(s, "coffee"))).toBe(
 			"release on pause → interrupt castor",
@@ -415,8 +433,8 @@ describe("describeDrop", () => {
 
 	test("names the desk owner when pairing, and falls back when pairing is off", () => {
 		const pair = fillPrompt(DEFAULT_PAIR_PROMPT, { name: "castor", other: "pollux" })
-		expect(whileHolding("castor", { px: 44, py: 20 })).toBe(`release on pollux → castor: ${pair}`)
-		expect(whileHolding("castor", { px: 44, py: 20 }, null)).toBe("release to put castor back")
+		expect(whileHolding("castor", POLLUX_DESK)).toBe(`release on pollux → castor: ${pair}`)
+		expect(whileHolding("castor", POLLUX_DESK, null)).toBe("release to put castor back")
 	})
 
 	test("empty floor puts the agent back; outside the room dismisses", () => {

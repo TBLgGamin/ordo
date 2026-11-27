@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { cellToPixel, dissolveShows, officeGeometry } from "../src/cli/office/view"
+import { type LibraryEntry, STATION_LIBRARY, stationDetail } from "../src/cli/office/stations"
+import {
+	cellToPixel,
+	dissolveShows,
+	officeGeometry,
+	pickerGeometry,
+	pickerRow,
+	pickerWindow,
+} from "../src/cli/office/view"
 
 describe("officeGeometry", () => {
 	test("the scale is 1 until the window holds twice the minimum room", () => {
@@ -114,5 +122,149 @@ describe("cellToPixel", () => {
 		expect(cellToPixel(-1, -1, 2)).toEqual({ px: -1, py: -1 })
 		expect(cellToPixel(200, 60, 1).px).toBe(200)
 		expect(cellToPixel(200, 60, 1).py).toBe(121)
+	})
+})
+
+describe("pickerGeometry", () => {
+	test("the card is centred and no wider than 84 columns, clear of the side columns' tiles", () => {
+		// at scale 1 the tiles and their labels take 12 columns at each wall, plus a gap
+		const wide = pickerGeometry(120, 30, 1, 16)
+		expect(wide).toMatchObject({ width: 84, left: 18 })
+		expect(wide.left).toBeGreaterThanOrEqual(13)
+		expect(wide.left + wide.width).toBeLessThanOrEqual(120 - 13)
+		// a larger scale makes the tiles' strip wider in cells
+		expect(pickerGeometry(176, 44, 2, 16)).toMatchObject({ width: 84, left: 46 })
+		// a window with less room than the card wants gives up the margins first, then the width
+		expect(pickerGeometry(60, 30, 1, 16)).toMatchObject({ width: 40, left: 10 })
+		expect(pickerGeometry(30, 30, 1, 16)).toMatchObject({ width: 30, left: 0 })
+	})
+
+	test("the card starts under the wall and holds as many stations as it has height for", () => {
+		// 6 rows of wall at scale 1, one more for air; title, footer and padding take four rows
+		expect(pickerGeometry(120, 30, 1, 16)).toMatchObject({ top: 7, height: 20, rows: 16 })
+		expect(pickerGeometry(120, 20, 1, 16)).toMatchObject({ top: 7, height: 13, rows: 9 })
+		// the wall is twice as tall in cells at scale 2
+		expect(pickerGeometry(176, 60, 2, 16)).toMatchObject({ top: 13, height: 20, rows: 16 })
+		// a short list makes a short card
+		expect(pickerGeometry(120, 30, 1, 3)).toMatchObject({ top: 7, height: 7, rows: 3 })
+	})
+
+	test("a short window gives up the view of the wall to keep a usable card", () => {
+		expect(pickerGeometry(120, 12, 1, 16)).toMatchObject({ top: 3, height: 9, rows: 5 })
+		// and a tiny one still lists a station
+		expect(pickerGeometry(120, 5, 1, 16)).toMatchObject({ top: 0, height: 5, rows: 1 })
+		const none = pickerGeometry(0, 0, 1, 16)
+		expect(none.rows).toBeGreaterThanOrEqual(1)
+		expect(none.width).toBe(0)
+	})
+
+	test("the card always fits inside the stage", () => {
+		for (const [cols, rows, scale] of [
+			[88, 22, 1],
+			[120, 30, 1],
+			[176, 44, 2],
+			[300, 100, 3],
+			[50, 14, 1],
+		] as const) {
+			for (const count of [1, 5, 16, 40]) {
+				const g = pickerGeometry(cols, rows, scale, count)
+				expect(g.left).toBeGreaterThanOrEqual(0)
+				expect(g.left + g.width).toBeLessThanOrEqual(cols)
+				expect(g.top).toBeGreaterThanOrEqual(0)
+				expect(g.top + g.height).toBeLessThanOrEqual(rows)
+				expect(g.rows).toBeLessThanOrEqual(count)
+			}
+		}
+	})
+})
+
+describe("pickerWindow", () => {
+	test("leaves the window alone while the cursor is inside it", () => {
+		for (const cursor of [2, 3, 4, 5, 6]) expect(pickerWindow(2, cursor, 5, 20)).toBe(2)
+	})
+
+	test("slides the least that brings the cursor back in", () => {
+		expect(pickerWindow(5, 3, 5, 20)).toBe(3)
+		expect(pickerWindow(0, 5, 5, 20)).toBe(1)
+		expect(pickerWindow(0, 7, 5, 20)).toBe(3)
+		// wrapping from the last station to the first (and back) shows the end it lands on
+		expect(pickerWindow(15, 0, 5, 20)).toBe(0)
+		expect(pickerWindow(0, 19, 5, 20)).toBe(15)
+	})
+
+	test("never shows past the end of the list or before its start", () => {
+		expect(pickerWindow(18, 19, 5, 20)).toBe(15)
+		expect(pickerWindow(-3, 0, 5, 20)).toBe(0)
+		expect(pickerWindow(7, 2, 10, 4)).toBe(0)
+		expect(pickerWindow(0, 0, 10, 0)).toBe(0)
+	})
+
+	test("whatever the cursor does, it ends up inside the window", () => {
+		let top = 0
+		for (const cursor of [0, 4, 9, 15, 19, 3, 0, 19, 10, 11, 12]) {
+			top = pickerWindow(top, cursor, 6, 20)
+			expect(cursor).toBeGreaterThanOrEqual(top)
+			expect(cursor).toBeLessThan(top + 6)
+		}
+	})
+})
+
+describe("pickerRow", () => {
+	const tests = STATION_LIBRARY.find((s) => s.id === "tests")
+	const entry = (over: Partial<LibraryEntry> = {}): LibraryEntry => {
+		if (!tests) throw new Error("no tests station")
+		return { station: tests, enabled: true, custom: false, ...over }
+	}
+	const widths = { label: 8, icon: 9 }
+
+	test("shows a check, the label, the icon and the first line of the prompt in aligned columns", () => {
+		const row = pickerRow(entry(), true, widths, 200)
+		expect(row).toEqual({
+			mark: "[x]",
+			label: "tests   ",
+			icon: "tests    ",
+			detail: tests ? stationDetail(tests) : "",
+			crowded: false,
+		})
+		expect(pickerRow(entry({ enabled: false }), true, widths, 200).mark).toBe("[ ]")
+	})
+
+	test("cuts what does not fit with an ellipsis, to the width of the card", () => {
+		// 3 + 1 + 8 + 1 + 9 + 1 columns of fixed text leave 47 for the prompt
+		const row = pickerRow(entry(), true, widths, 70)
+		expect(row.detail).toHaveLength(47)
+		expect(row.detail.endsWith("…")).toBe(true)
+		const full = tests ? stationDetail(tests) : ""
+		expect(full.startsWith(row.detail.slice(0, -1))).toBe(true)
+		// a card too narrow for any detail shows none
+		expect(pickerRow(entry(), true, widths, 20).detail).toBe("")
+		expect(pickerRow(entry(), true, widths, 23).detail).toBe("")
+		expect(pickerRow(entry(), true, widths, 24).detail).toBe("…")
+	})
+
+	test("a station that is on but has no slot in the room says so", () => {
+		const crowded = pickerRow(entry(), false, widths, 200)
+		expect(crowded.crowded).toBe(true)
+		expect(crowded.detail).toMatch(/^no room/)
+		// a station that is off needs no slot, and one with a slot is not crowded
+		const off = pickerRow(entry({ enabled: false }), false, widths, 200)
+		expect(off.crowded).toBe(false)
+		expect(off.detail).toBe(tests ? stationDetail(tests) : "")
+		expect(pickerRow(entry(), true, widths, 200).crowded).toBe(false)
+	})
+
+	test("stations without a prompt say what their action does", () => {
+		const door = STATION_LIBRARY.find((s) => s.id === "door")
+		if (!door) throw new Error("no door")
+		const row = pickerRow({ station: door, enabled: true, custom: false }, true, widths, 200)
+		expect(row.label).toBe("dismiss ")
+		expect(row.icon).toBe("door     ")
+		expect(row.detail).toBe(stationDetail(door))
+	})
+
+	test("long labels and icon names are padded to the column, never cut", () => {
+		const row = pickerRow(entry(), true, { label: 12, icon: 9 }, 200)
+		expect(row.label).toBe("tests       ")
+		expect(row.label).toHaveLength(12)
 	})
 })

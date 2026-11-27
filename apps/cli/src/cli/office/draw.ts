@@ -43,7 +43,8 @@ import {
 	ENVELOPE_PALETTE,
 	ENVELOPE_ROWS,
 	HELPER_ROWS,
-	ICONS,
+	STATION_ANIM_MS,
+	STATION_ART,
 } from "./sprites"
 
 /** The colours the scene takes from the app theme, as 0xRRGGBB. */
@@ -239,11 +240,22 @@ function drawDoor(c: PixelCanvas, door: Rect, theme: OfficeTheme): void {
 	setPx(c, door.x + door.w - 3, door.y + 7, theme.accent)
 }
 
-/** A station's furniture, standing on the floor (with a contact shadow) or against the wall. */
-function drawTile(c: PixelCanvas, slot: StationSlot, theme: OfficeTheme): void {
-	const { x, y } = slot.rect
-	if (y >= WALL_H) fillRect(c, x + 1, y + 11, 10, 1, FLOOR_SHADOW)
-	blit(c, ICONS[slot.station.icon], x, y, artPalette(theme.accent, theme.accentBright))
+/** Tile labels (`3 tests`) are cut to this many columns so neighbouring tiles' labels stay apart. */
+const TILE_LABEL_MAX = 10
+
+/**
+ * A station standing on the floor (with a contact shadow) or against the wall: at rest, or
+ * playing its two "in use" frames while an agent stands at its spot by it.
+ */
+function drawTile(c: PixelCanvas, slot: StationSlot, state: OfficeState, theme: OfficeTheme): void {
+	const { x, y, w, h } = slot.rect
+	const art = STATION_ART[slot.station.icon]
+	const used = state.actors.some(
+		(a) => a.phase === "trip" && a.tripStation === slot.station.id && a.x === a.tx && a.y === a.ty,
+	)
+	const rows = used ? art.active[Math.floor(state.time / STATION_ANIM_MS) % 2] : art.idle
+	if (y >= WALL_H) fillRect(c, x, y + h - 1, w, 1, FLOOR_SHADOW)
+	blit(c, rows ?? art.idle, x, y, artPalette(theme.accent, theme.accentBright))
 }
 
 /** A 1 px frame just outside `r`. */
@@ -388,7 +400,8 @@ export function drawOffice(state: OfficeState, canvas: PixelCanvas, theme: Offic
 	if (layout.board) drawBoard(canvas, layout.board)
 	if (layout.door) drawDoor(canvas, layout.door, theme)
 	for (const slot of layout.stations) {
-		if (slot.rect !== layout.board && slot.rect !== layout.door) drawTile(canvas, slot, theme)
+		if (slot.rect !== layout.board && slot.rect !== layout.door)
+			drawTile(canvas, slot, state, theme)
 	}
 	if (state.drag) {
 		for (const slot of layout.stations) {
@@ -488,12 +501,16 @@ export function officeLabels(
 	for (const slot of layout.stations) {
 		const { station, rect, hotkey } = slot
 		const key = station.id === "door" ? "x" : hotkey > 0 ? String(hotkey) : ""
-		const text = truncate(key ? `${key} ${station.label}` : station.label, Math.max(rect.w, 12))
-		const lit = busy.has(station.id)
 		const onBoard = rect === layout.board
+		const tile = !onBoard && rect !== layout.door
+		const label = key ? `${key} ${station.label}` : station.label
+		const text = truncate(label, tile ? TILE_LABEL_MAX : Math.max(rect.w, 12))
+		const lit = busy.has(station.id)
+		// tiles on the right wall end their label at the tile's right edge, so it stays in the room
+		const rightAligned = onBoard || (tile && rect.x > layout.w / 2)
 		labels.push({
-			// the board's chip sits on its bottom edge at the right; the rest just under their slot
-			x: onBoard ? rect.x + rect.w - text.length : rect.x,
+			// the board's chip sits on its bottom edge; everything else just under its slot
+			x: rightAligned ? rect.x + rect.w - text.length : rect.x,
 			y: onBoard ? rect.y + rect.h - 2 : rect.y + rect.h,
 			width: text.length,
 			text,

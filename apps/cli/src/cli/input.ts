@@ -1,4 +1,8 @@
-export type InputMode = "none" | "rename" | "confirmDelete" | "prompt" | "confirmKill"
+/**
+ * What the next key means. `stations`: the station picker is open over the office and owns the
+ * arrows, Space, Enter and Esc.
+ */
+export type InputMode = "none" | "rename" | "confirmDelete" | "prompt" | "confirmKill" | "stations"
 
 export type View = "activity" | "office"
 
@@ -47,6 +51,10 @@ export type InputAction =
 	| { type: "promptPane"; id: string; text: string }
 	| { type: "killPane"; id: string }
 	| { type: "toggleBoard" }
+	| { type: "openStations" }
+	| { type: "closeStations" }
+	| { type: "stationCursor"; delta: number }
+	| { type: "stationToggle" }
 
 export interface InputResult {
 	state: InputState
@@ -138,6 +146,8 @@ function officeKey(state: InputState, key: KeyLike): InputResult {
 	if (key.name === "left") return keep(state, { type: "selectPane", delta: -1 })
 	if (key.name === "right") return keep(state, { type: "selectPane", delta: 1 })
 	if (key.sequence === "b") return keep(state, { type: "toggleBoard" })
+	if (key.sequence === "s")
+		return keep({ ...state, mode: "stations", buffer: "" }, { type: "openStations" })
 
 	// everything below acts on the selected pane
 	const id = state.selectedPane
@@ -196,6 +206,18 @@ export function handleKey(state: InputState, key: KeyLike): InputResult {
 			return reset(state, { type: "promptPane", id: state.promptTarget, text: state.buffer })
 		}
 		return typed(state, key) ?? keep(state, { type: "none" })
+	}
+
+	if (state.mode === "stations") {
+		if (key.name === "escape" || key.sequence === "s") {
+			return reset(state, { type: "closeStations" })
+		}
+		if (key.name === "up") return keep(state, { type: "stationCursor", delta: -1 })
+		if (key.name === "down") return keep(state, { type: "stationCursor", delta: 1 })
+		if (key.name === "space" || key.name === "return" || key.name === "enter") {
+			return keep(state, { type: "stationToggle" })
+		}
+		return keep(state, { type: "none" })
 	}
 
 	return state.view === "office" ? officeKey(state, key) : activityKey(state, key)

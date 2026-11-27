@@ -23,7 +23,13 @@ import {
 	stepOffice,
 	syncActors,
 } from "../src/cli/office/scene"
-import { DEFAULT_PAIR_PROMPT, DEFAULT_STATIONS, type Station } from "../src/cli/office/stations"
+import { STATION_ANIM_MS, STATION_ART } from "../src/cli/office/sprites"
+import {
+	DEFAULT_PAIR_PROMPT,
+	DEFAULT_STATIONS,
+	STATION_LIBRARY,
+	type Station,
+} from "../src/cli/office/stations"
 import { createCanvas } from "../src/cli/pixels"
 import { ACCENT } from "../src/cli/theme"
 
@@ -72,7 +78,7 @@ describe("layoutOffice", () => {
 		expect(layoutOffice(44, 26, DEFAULT_STATIONS, 1)).not.toBeNull()
 	})
 
-	test("64 × 44 puts coffee, tests, megaphone and outbox in the side columns and drops review", () => {
+	test("64 × 44 puts six stations in the two side columns, 8 px tiles ten pixels apart", () => {
 		const layout = room(64, 44, 3)
 		const at = (id: string) => layout.stations.find((s) => s.station.id === id)
 		expect(layout.stations.map((s) => s.station.id)).toEqual([
@@ -81,14 +87,19 @@ describe("layoutOffice", () => {
 			"tests",
 			"megaphone",
 			"ship",
+			"review",
+			"lint",
 			"door",
 		])
-		expect(at("review")).toBeUndefined()
-		// left, right, left, right down the two columns
-		expect(at("coffee")?.rect).toEqual({ x: 1, y: 14, w: 12, h: 12 })
-		expect(at("tests")?.rect).toEqual({ x: 51, y: 14, w: 12, h: 12 })
-		expect(at("megaphone")?.rect).toEqual({ x: 1, y: 28, w: 12, h: 12 })
-		expect(at("ship")?.rect).toEqual({ x: 51, y: 28, w: 12, h: 12 })
+		for (const id of ["docs", "plan", "summary"]) expect(at(id)).toBeUndefined()
+		// left, right, left, right down the two columns, hugging the walls; 8 px of tile and a
+		// 2 px row for its label make the pitch
+		expect(at("coffee")?.rect).toEqual({ x: 1, y: 14, w: 8, h: 8 })
+		expect(at("tests")?.rect).toEqual({ x: 55, y: 14, w: 8, h: 8 })
+		expect(at("megaphone")?.rect).toEqual({ x: 1, y: 24, w: 8, h: 8 })
+		expect(at("ship")?.rect).toEqual({ x: 55, y: 24, w: 8, h: 8 })
+		expect(at("review")?.rect).toEqual({ x: 1, y: 34, w: 8, h: 8 })
+		expect(at("lint")?.rect).toEqual({ x: 55, y: 34, w: 8, h: 8 })
 	})
 
 	test("hotkeys count board, then the tiles in slot order; the door has none", () => {
@@ -99,8 +110,21 @@ describe("layoutOffice", () => {
 			["tests", 3],
 			["megaphone", 4],
 			["ship", 5],
+			["review", 6],
+			["lint", 7],
 			["door", 0],
 		])
+	})
+
+	test("only the first nine stations get a key", () => {
+		const layout = room(200, 80, 3, STATION_LIBRARY)
+		const keys = layout.stations.map((s) => s.hotkey)
+		expect(keys.filter((k) => k > 0).sort()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
+		expect(layout.stations.find((s) => s.station.id === "board")?.hotkey).toBe(1)
+		expect(layout.stations.find((s) => s.station.id === "door")?.hotkey).toBe(0)
+		// the tenth tile and everything after it have none
+		const tiles = layout.stations.filter((s) => s.station.id !== "board" && s.station.id !== "door")
+		expect(tiles.slice(8).every((s) => s.hotkey === 0)).toBe(true)
 	})
 
 	test("without a board or door the layout has neither and the first tile takes key 1", () => {
@@ -116,24 +140,77 @@ describe("layoutOffice", () => {
 		expect(layout.stations[0]?.hotkey).toBe(1)
 	})
 
-	test("tiles that do not fit in the side columns go on the wall, either side of the board", () => {
-		const extras: Station[] = Array.from({ length: 8 }, (_, i) => ({
+	test("tiles that do not fit in the side columns stand on the wall, either side of the board", () => {
+		const layout = room(120, 44, 3)
+		const tiles = layout.stations.filter((s) => s.station.id !== "board" && s.station.id !== "door")
+		// three rows in each side column fill six slots; the rest go on the wall
+		expect(tiles.map((s) => s.station.id)).toEqual([
+			"coffee",
+			"tests",
+			"megaphone",
+			"ship",
+			"review",
+			"lint",
+			"docs",
+			"plan",
+			"summary",
+		])
+		const wall = tiles.filter((s) => s.rect.y < 12)
+		const board = layout.board ?? { x: 0, y: 0, w: 0, h: 0 }
+		// two to the left of the board, one to the right, 12 px apart and clear of it, 2 px down
+		expect(wall.map((s) => s.rect)).toEqual([
+			{ x: 12, y: 2, w: 8, h: 8 },
+			{ x: 24, y: 2, w: 8, h: 8 },
+			{ x: board.x + board.w + 4, y: 2, w: 8, h: 8 },
+		])
+		for (const s of wall) expect(overlaps(s.rect, board)).toBe(false)
+	})
+
+	test("the stations the room has a slot for: more of them than 12 px tiles ever fitted", () => {
+		const many: Station[] = Array.from({ length: 30 }, (_, i) => ({
 			id: `extra${i}`,
 			label: `extra ${i}`,
 			icon: "note",
 			action: "prompt",
 			prompt: "x",
 		}))
-		const layout = room(120, 44, 3, [...DEFAULT_STATIONS, ...extras])
-		const tiles = layout.stations.filter((s) => s.station.id !== "board" && s.station.id !== "door")
-		// two rows in each side column, then the two wall slots next to the board
-		expect(tiles).toHaveLength(6)
-		const wall = tiles.filter((s) => s.rect.y === 0)
-		const board = layout.board ?? { x: 0, y: 0, w: 0, h: 0 }
-		expect(wall.map((s) => s.rect.x)).toEqual([12, board.x + board.w + 2])
-		for (const s of wall)
-			expect(overlaps(s.rect, layout.board ?? { x: 0, y: 0, w: 0, h: 0 })).toBe(false)
+		const chrome = DEFAULT_STATIONS.filter((s) => s.id === "board" || s.id === "door")
+		const tiles = (w: number, h: number) =>
+			room(w, h, 3, [...chrome, ...many]).stations.filter((s) => s.station.id.startsWith("extra"))
+				.length
+		expect(tiles(44, 26)).toBe(2)
+		expect(tiles(64, 44)).toBe(6)
+		expect(tiles(88, 44)).toBe(8)
+		expect(tiles(120, 44)).toBe(9)
+		expect(tiles(120, 60)).toBe(11)
+		expect(tiles(200, 80)).toBe(20)
+		// the whole library of 14 tiles, the board and the door fit a roomy window
+		expect(room(200, 80, 3, STATION_LIBRARY).stations).toHaveLength(STATION_LIBRARY.length)
+		// a station without a slot is left out, not squeezed in
+		const small = room(64, 44, 3, STATION_LIBRARY)
+		expect(small.stations.find((s) => s.station.id === "summary")).toBeUndefined()
 	})
+
+	test("side tiles keep to the 8 px grid: x hugs the wall, y steps by ten, the label row fits", () => {
+		for (const [w, h] of [
+			[44, 26],
+			[64, 44],
+			[88, 44],
+			[120, 60],
+			[200, 80],
+		] as const) {
+			const side = room(w, h, 0, STATION_LIBRARY).stations.filter((s) => s.rect.y >= 14)
+			expect(side.length).toBeGreaterThan(0)
+			for (const s of side) {
+				expect(s.rect).toMatchObject({ w: 8, h: 8 })
+				expect(s.rect.x).toBe(s.rect.x < w / 2 ? 1 : w - 9)
+				expect((s.rect.y - 14) % 10).toBe(0)
+				// the 2 px label row under the tile is on stage too
+				expect(s.rect.y + 10).toBeLessThanOrEqual(h)
+			}
+		}
+	})
+
 	test("desks give way to compact cells exactly when the agents no longer fit", () => {
 		const desk = room(64, 44, 4)
 		expect(desk.mode).toBe("desk")
@@ -142,11 +219,24 @@ describe("layoutOffice", () => {
 
 		const compact = room(64, 44, 5)
 		expect(compact.mode).toBe("compact")
-		expect(compact.capacity).toBe(6)
+		expect(compact.capacity).toBe(8)
 		expect(compact.cells.every((c) => c.w === 10 && c.h === 12)).toBe(true)
 	})
 
-	test("no tile, board, door or desk overlaps another; every y and height is even", () => {
+	test("the desk area widens with the narrower tile columns and stays clear of them", () => {
+		for (const w of [64, 88, 120]) {
+			const layout = room(w, 44, 3)
+			const first = layout.cells[0]
+			const last = layout.cells[layout.cells.length - 1]
+			// tiles and their labels take the 12 px strips at either wall
+			expect(first?.x).toBeGreaterThanOrEqual(12)
+			expect((last?.x ?? 0) + (last?.w ?? 0)).toBeLessThanOrEqual(w - 12)
+		}
+		// 88 wide: four desks across (three when tiles were 12 px)
+		expect(room(88, 44, 3).cells.filter((c) => c.y === 14)).toHaveLength(4)
+	})
+
+	test("no tile, board, door, poster or desk overlaps another; every y and height is even", () => {
 		for (const [w, h] of [
 			[44, 26],
 			[64, 44],
@@ -155,10 +245,11 @@ describe("layoutOffice", () => {
 			[200, 80],
 		] as const) {
 			for (const count of [0, 3, 12]) {
-				const layout = room(w, h, count)
+				const layout = room(w, h, count, STATION_LIBRARY)
 				const rects: { name: string; rect: Rect }[] = [
 					...layout.stations.map((s) => ({ name: s.station.id, rect: s.rect })),
 					...layout.cells.map((rect, i) => ({ name: `cell${i}`, rect })),
+					{ name: "poster", rect: layout.poster },
 				]
 				for (const { rect } of rects) {
 					expect(rect.y % 2).toBe(0)
@@ -182,7 +273,50 @@ describe("layoutOffice", () => {
 							])
 					}
 				}
-				expect(layout.poster.y % 2).toBe(0)
+			}
+		}
+	})
+
+	test("a label of up to ten characters under a tile never reaches a neighbour, the board or a desk", () => {
+		// a tile's label hangs toward the room's centre: right from the left half, left from the right
+		const hung = (rect: Rect, w: number): Rect => ({
+			x: rect.x > w / 2 ? rect.x + rect.w - 10 : rect.x,
+			y: rect.y,
+			w: 10,
+			h: rect.h + 2,
+		})
+		for (const [w, h] of [
+			[44, 26],
+			[64, 44],
+			[88, 44],
+			[120, 60],
+			[200, 80],
+		] as const) {
+			for (const stations of [STATION_LIBRARY, STATION_LIBRARY.filter((s) => s.id !== "board")]) {
+				const layout = room(w, h, 6, stations)
+				const tiles = layout.stations.filter(
+					(s) => s.rect !== layout.board && s.rect !== layout.door,
+				)
+				const others = [
+					...layout.cells,
+					layout.poster,
+					...(layout.board ? [layout.board] : []),
+					...(layout.door ? [layout.door] : []),
+				]
+				tiles.forEach((s, i) => {
+					const mine = hung(s.rect, w)
+					expect(mine.x).toBeGreaterThanOrEqual(0)
+					expect(mine.x + mine.w).toBeLessThanOrEqual(w)
+					for (const other of others)
+						expect([s.station.id, overlaps(mine, other)]).toEqual([s.station.id, false])
+					for (const t of tiles.slice(i + 1)) {
+						expect([s.station.id, t.station.id, overlaps(mine, hung(t.rect, w))]).toEqual([
+							s.station.id,
+							t.station.id,
+							false,
+						])
+					}
+				})
 			}
 		}
 	})
@@ -233,27 +367,27 @@ describe("syncActors", () => {
 	})
 
 	test("more panes than desks: the last desk is reserved for +N and the rest have no character", () => {
-		const layout = room(64, 44, 8)
-		expect(layout.capacity).toBe(6)
+		const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+		const layout = room(64, 44, ids.length)
+		expect(layout.capacity).toBe(8)
 		const state = createOffice(layout)
-		const ids = ["a", "b", "c", "d", "e", "f", "g", "h"]
 		syncActors(
 			state,
 			ids.map((id) => input(id)),
 			NOW,
 		)
-		expect(state.actors.map((a) => a.id)).toEqual(["a", "b", "c", "d", "e"])
+		expect(state.actors.map((a) => a.id)).toEqual(["a", "b", "c", "d", "e", "f", "g"])
 		expect(state.overflow).toBe(3)
-		expect(new Set(state.actors.map((a) => a.cell)).size).toBe(5)
-		expect(state.actors.every((a) => a.cell < 5)).toBe(true)
+		expect(new Set(state.actors.map((a) => a.cell)).size).toBe(7)
+		expect(state.actors.every((a) => a.cell < 7)).toBe(true)
 
 		// panes that no longer overflow come back
 		syncActors(
 			state,
-			ids.slice(0, 6).map((id) => input(id)),
+			ids.slice(0, 8).map((id) => input(id)),
 			NOW,
 		)
-		expect(state.actors).toHaveLength(6)
+		expect(state.actors).toHaveLength(8)
 		expect(state.overflow).toBe(0)
 	})
 
@@ -379,8 +513,8 @@ describe("stepOffice", () => {
 		for (let i = 0; i < 1000 && (tired.x !== tired.tx || tired.y !== tired.ty); i++) {
 			stepOffice(state, 16)
 		}
-		// the coffee tile is in the left column, so the agent stands at its right edge
-		expect([tired.x, tired.y]).toEqual([(coffee?.rect.x ?? 0) + 7, (coffee?.rect.y ?? 0) + 2])
+		// the coffee tile is in the left column, so the agent stands beside it, feet on its base line
+		expect([tired.x, tired.y]).toEqual([(coffee?.rect.x ?? 0) + 8, (coffee?.rect.y ?? 0) - 2])
 		expect(tired.pose).toBe("sip")
 		// idle forever: it stays at the machine
 		for (let i = 0; i < 600; i++) stepOffice(state, 16)
@@ -399,7 +533,7 @@ describe("stepOffice", () => {
 		expect(a.tripStation).toBe("megaphone")
 		const tile = layout.stations.find((s) => s.station.id === "megaphone")?.rect
 		for (let i = 0; i < 2000 && (a.x !== a.tx || a.y !== a.ty); i++) stepOffice(state, 16)
-		expect([a.x, a.y]).toEqual([(tile?.x ?? 0) + 7, (tile?.y ?? 0) + 2])
+		expect([a.x, a.y]).toEqual([(tile?.x ?? 0) + 8, (tile?.y ?? 0) - 2])
 		const arrived = state.time
 		settle(state)
 		expect(state.time - arrived).toBeGreaterThanOrEqual(1500)
@@ -471,7 +605,7 @@ describe("stationFor", () => {
 		expect(stationFor(agent("waiting", "needs your answer"), layout, 0)).toBe("megaphone")
 	})
 
-	test("test, commit and review commands go to tests, outbox and review", () => {
+	test("test, commit and review commands go to tests, save and review", () => {
 		for (const d of [
 			"bun test",
 			"Run tests",
@@ -541,7 +675,7 @@ describe("station presence", () => {
 		run(state, 6000)
 		expect(a.phase).toBe("trip")
 		expect(a.tripStation).toBe("tests")
-		expect([a.x, a.y]).toEqual([tile(layout, "tests").x - 3, tile(layout, "tests").y + 2])
+		expect([a.x, a.y]).toEqual([tile(layout, "tests").x - 8, tile(layout, "tests").y - 2])
 
 		// back to thinking: it walks home
 		syncActors(
@@ -572,7 +706,7 @@ describe("station presence", () => {
 		expect(phases.has("returning")).toBe(false)
 		expect(a.phase).toBe("trip")
 		expect(a.tripStation).toBe("ship")
-		expect([a.x, a.y]).toEqual([tile(layout, "ship").x - 3, tile(layout, "ship").y + 2])
+		expect([a.x, a.y]).toEqual([tile(layout, "ship").x - 8, tile(layout, "ship").y - 2])
 	})
 
 	test("activity trips keep their minimum stay even when the work changes at once", () => {
@@ -602,8 +736,8 @@ describe("station presence", () => {
 		run(state, 6000)
 		expect(a.phase).toBe("trip")
 		expect(a.tripStation).toBe("megaphone")
-		expect([a.x, a.y]).toEqual([tile(layout, "megaphone").x + 7, tile(layout, "megaphone").y + 2])
-		expect(a.pose).toBe("raise")
+		expect([a.x, a.y]).toEqual([tile(layout, "megaphone").x + 8, tile(layout, "megaphone").y - 2])
+		expect(a.pose).toBe(STATION_ART.megaphone.pose)
 		// still waiting, however long
 		run(state, 20_000)
 		expect(a.tripStation).toBe("megaphone")
@@ -711,7 +845,7 @@ describe("station presence", () => {
 		const b = actor(state, "b")
 		const t = tile(layout, "tests")
 		// the tests tile is in the right column: the queue grows to the left
-		expect([a.x, a.y]).toEqual([t.x - 3, t.y + 2])
+		expect([a.x, a.y]).toEqual([t.x - 8, t.y - 2])
 		expect(b.x).toBeLessThan(a.x)
 		expect([a.x, a.y]).not.toEqual([b.x, b.y])
 		expect(b.y % 2).toBe(0)
@@ -720,7 +854,7 @@ describe("station presence", () => {
 		// the first one goes home: the second steps up to the front
 		returnHome(state, a)
 		run(state, 2000)
-		expect([b.x, b.y]).toEqual([t.x - 3, t.y + 2])
+		expect([b.x, b.y]).toEqual([t.x - 8, t.y - 2])
 	})
 
 	test("left-column and wall stations queue too, and the door spreads along the wall", () => {
@@ -728,7 +862,7 @@ describe("station presence", () => {
 		const state = createOffice(layout)
 		syncActors(state, [input("a", "idle"), input("b", "idle"), input("c", "idle")], NOW)
 		settle(state)
-		for (const id of ["coffee", "review", "door"]) {
+		for (const id of ["coffee", "docs", "door"]) {
 			for (const who of ["a", "b", "c"]) sendToStation(state, who, id, NOW)
 			run(state, 400)
 			const spots = state.actors.map((x) => `${x.tx},${x.ty}`)
@@ -742,7 +876,7 @@ describe("station presence", () => {
 			const left = tile(layout, "coffee")
 			if (id === "coffee") {
 				const xs = state.actors.map((x) => x.tx).sort((p, q) => p - q)
-				expect(xs[0]).toBe(left.x + 7)
+				expect(xs[0]).toBe(left.x + 8)
 				expect(xs[2]).toBeGreaterThan(xs[1] ?? 0)
 			}
 			for (const who of state.actors) returnHome(state, who)
@@ -779,6 +913,202 @@ describe("station presence", () => {
 		)
 		run(crowd, 8000)
 		expect(new Set(crowd.actors.map((x) => x.x)).size).toBe(4)
+	})
+})
+
+describe("using a station", () => {
+	const tile = (layout: OfficeLayout, id: string) =>
+		layout.stations.find((s) => s.station.id === id)?.rect ?? { x: 0, y: 0, w: 0, h: 0 }
+
+	/** Walk `a` to the spot it was sent to (up to 50 s). */
+	function arrive(state: OfficeState, id: string): void {
+		const a = actor(state, id)
+		for (let i = 0; i < 3000 && (a.x !== a.tx || a.y !== a.ty); i++) stepOffice(state, 16)
+	}
+
+	test("at a tile an agent does what the tile is for: its pose comes from the tile's art", () => {
+		// a room with a slot for every station of the library
+		const layout = room(200, 80, 1, STATION_LIBRARY)
+		const state = createOffice(layout)
+		syncActors(state, [input("a", "thinking")], NOW)
+		settle(state)
+		const a = actor(state, "a")
+		expect(layout.stations).toHaveLength(STATION_LIBRARY.length)
+		for (const slot of layout.stations) {
+			sendToStation(state, "a", slot.station.id, NOW)
+			arrive(state, "a")
+			expect([a.x, a.y]).toEqual([a.tx, a.ty])
+			// the board is written on and the door only waited at; every tile has its own use
+			const pose =
+				slot.station.id === "board"
+					? "write"
+					: slot.station.id === "door"
+						? "idle"
+						: STATION_ART[slot.station.icon].pose
+			expect([slot.station.id, a.pose]).toEqual([slot.station.id, pose])
+			returnHome(state, a)
+			settle(state)
+		}
+	})
+
+	test("an agent at the mug sips, and the tiles do not all call for the same pose", () => {
+		expect(STATION_ART.coffee.pose).toBe("sip")
+		const tiles = STATION_LIBRARY.filter((s) => s.id !== "board" && s.id !== "door")
+		expect(new Set(tiles.map((s) => STATION_ART[s.icon].pose)).size).toBeGreaterThanOrEqual(4)
+
+		const layout = room(88, 44, 1)
+		const state = createOffice(layout)
+		syncActors(state, [input("a", "thinking")], NOW)
+		settle(state)
+		sendToStation(state, "a", "coffee", NOW)
+		arrive(state, "a")
+		expect(actor(state, "a").pose).toBe("sip")
+	})
+
+	test("every pose an agent takes at a tile animates while it stays", () => {
+		const layout = room(200, 80, 1, STATION_LIBRARY)
+		const state = createOffice(layout)
+		syncActors(state, [input("a", "thinking")], NOW)
+		settle(state)
+		const a = actor(state, "a")
+		for (const slot of layout.stations) {
+			if (slot.rect === layout.board || slot.rect === layout.door) continue
+			sendToStation(state, "a", slot.station.id, NOW)
+			arrive(state, "a")
+			let flips = 0
+			let frame = a.frame
+			for (let i = 0; i < 75; i++) {
+				stepOffice(state, 16)
+				if (a.frame !== frame) flips++
+				frame = a.frame
+			}
+			// 1.2 s at the slowest pose (800 ms) shows at least one new frame
+			expect([slot.station.id, flips > 0]).toEqual([slot.station.id, true])
+			returnHome(state, a)
+			settle(state)
+		}
+	})
+
+	test("an agent at a side tile faces it; at a wall tile those off to the side face it too", () => {
+		const layout = room(88, 44, 3)
+		const state = createOffice(layout)
+		syncActors(state, [input("a", "thinking"), input("b", "thinking"), input("c", "thinking")], NOW)
+		settle(state)
+		const a = actor(state, "a")
+		sendToStation(state, "a", "coffee", NOW)
+		arrive(state, "a")
+		// coffee is in the left column: the agent stands to its right and looks left
+		expect(a.facing).toBe(-1)
+		returnHome(state, a)
+		settle(state)
+		sendToStation(state, "a", "tests", NOW)
+		arrive(state, "a")
+		expect(a.facing).toBe(1)
+		returnHome(state, a)
+		settle(state)
+
+		// three at the docs on the wall: one right under it, one to either side, both looking at it
+		const docs = tile(layout, "docs")
+		for (const id of ["a", "b", "c"]) {
+			sendToStation(state, id, "docs", NOW)
+			stepOffice(state, 16)
+		}
+		for (const id of ["a", "b", "c"]) arrive(state, id)
+		const [first, second, third] = ["a", "b", "c"].map((id) => actor(state, id))
+		expect([first?.x, first?.y]).toEqual([docs.x, 12])
+		expect([second?.x, second?.y]).toEqual([docs.x + 9, 12])
+		expect([third?.x, third?.y]).toEqual([docs.x - 9, 12])
+		expect(second?.facing).toBe(-1)
+		expect(third?.facing).toBe(1)
+	})
+
+	test("a station in use redraws on its own 300 ms beat even while the agent holds still", () => {
+		const layout = room(88, 44, 1)
+		const state = createOffice(layout)
+		// idle for 46 s: it fetches coffee and stays there, with nothing else on the clock to move
+		syncActors(
+			state,
+			[input("a", "idle", { activity: activity("idle", { since: NOW - 46_000 }) })],
+			NOW,
+		)
+		const a = actor(state, "a")
+		for (let i = 0; i < 3000 && !(a.phase === "trip" && a.x === a.tx && a.y === a.ty); i++) {
+			stepOffice(state, 16)
+		}
+		expect(a.tripStation).toBe("coffee")
+		let beats = 0
+		let flips = 0
+		for (let i = 0; i < 125; i++) {
+			const before = state.time
+			const frame = a.frame
+			const dirty = stepOffice(state, 16)
+			const beat = Math.floor(before / STATION_ANIM_MS) !== Math.floor(state.time / STATION_ANIM_MS)
+			const flipped = a.frame !== frame
+			// a redraw is due exactly when the station turns to its other frame or the pose does
+			expect(dirty).toBe(beat || flipped)
+			if (beat) beats++
+			if (flipped) flips++
+		}
+		expect(beats).toBeGreaterThanOrEqual(6)
+		// the mug's own frames turn over slower than the station's beat: the beat did the redrawing
+		expect(flips).toBeLessThan(beats)
+	})
+
+	test("the board and the door do not beat: nothing redraws while an agent waits there", () => {
+		const layout = room(88, 44, 1)
+		const state = createOffice(layout)
+		syncActors(state, [input("a", "reading")], NOW)
+		settle(state)
+		const a = actor(state, "a")
+		sendToStation(state, "a", "door", NOW)
+		arrive(state, "a")
+		// at the door the pose is idle (600 ms frames); everything else holds still
+		for (let i = 0; i < 40; i++) {
+			const before = state.time
+			const frame = a.frame
+			const dirty = stepOffice(state, 16)
+			const flipped = a.frame !== frame
+			const beat = Math.floor(before / STATION_ANIM_MS) !== Math.floor(state.time / STATION_ANIM_MS)
+			if (beat && !flipped) expect(dirty).toBe(false)
+		}
+	})
+
+	test("switching stations keeps a visit to one that is still there, wherever it moved to", () => {
+		const without = (id: string) =>
+			room(
+				120,
+				44,
+				1,
+				DEFAULT_STATIONS.filter((s) => s.id !== id),
+			)
+		const full = room(120, 44, 1)
+		const state = createOffice(full)
+		syncActors(state, [input("a", "thinking")], NOW)
+		settle(state)
+		sendToStation(state, "a", "tests", NOW)
+		const a = actor(state, "a")
+		arrive(state, "a")
+		const before = tile(full, "tests")
+		// tests is the second tile: the right column's first slot
+		expect([a.x, a.y]).toEqual([before.x - 8, before.y - 2])
+
+		// coffee is switched off: tests moves up to the first slot, in the left column
+		const noCoffee = without("coffee")
+		relayout(state, noCoffee)
+		expect(a.phase).toBe("trip")
+		expect(a.tripStation).toBe("tests")
+		// the first step re-aims it at the tile's new spot
+		run(state, 6000)
+		const after = tile(noCoffee, "tests")
+		expect(after).not.toEqual(before)
+		expect([a.x, a.y]).toEqual([after.x + 8, after.y - 2])
+		expect(a.pose).toBe(STATION_ART.tests.pose)
+
+		// tests itself is switched off: there is nothing to visit, so the agent goes home
+		relayout(state, without("tests"))
+		settle(state)
+		expect(a.phase).toBe("home")
+		expect(state.drag).toBeNull()
 	})
 })
 
@@ -842,6 +1172,30 @@ describe("hit testing", () => {
 		expect(stationAt(state, layout.board?.x ?? 0, 4)?.station.id).toBe("board")
 		expect(stationAt(state, (layout.door?.x ?? 0) + 2, 4)?.station.id).toBe("door")
 		expect(stationAt(state, 40, 30)).toBeUndefined()
+	})
+
+	test("a tile also answers for the row of its label, and a column of tiles leaves no gap", () => {
+		const { state, layout } = stage()
+		const at = (id: string) => layout.stations.find((s) => s.station.id === id)?.rect
+		const coffee = at("coffee")
+		const megaphone = at("megaphone")
+		expect(coffee).toEqual({ x: 1, y: 14, w: 8, h: 8 })
+		expect(megaphone).toEqual({ x: 1, y: 24, w: 8, h: 8 })
+		// down the column: the tile, its label row (both pixel rows of the cell), then the next tile
+		for (let py = 13; py < 34; py++) {
+			expect([py, stationAt(state, 4, py)?.station.id]).toEqual([
+				py,
+				py < 24 ? "coffee" : "megaphone",
+			])
+		}
+		// the board and the door have no label row: they only grow by a pixel
+		const board = layout.board ?? { x: 0, y: 0, w: 0, h: 0 }
+		expect(stationAt(state, board.x, board.y + board.h)?.station.id).toBe("board")
+		expect(stationAt(state, board.x, board.y + board.h + 1)).toBeUndefined()
+		// a wall tile's label row is on the wall, just under it
+		const docs = at("docs") ?? { x: 0, y: 0, w: 0, h: 0 }
+		expect(stationAt(state, docs.x + 3, docs.y + docs.h + 1)?.station.id).toBe("docs")
+		expect(stationAt(state, docs.x + 3, docs.y + docs.h + 2)).toBeUndefined()
 	})
 
 	test("cellAt finds the desk under a point, or -1", () => {
@@ -941,7 +1295,7 @@ describe("random sessions", () => {
 		const theme = defaultOfficeTheme()
 
 		for (let round = 0; round < 40; round++) {
-			const stations = DEFAULT_STATIONS.filter(() => rnd() > 0.15)
+			const stations = STATION_LIBRARY.filter(() => rnd() > 0.15)
 			let w = 44 + int(100)
 			let h = 26 + int(50)
 			let count = int(12)

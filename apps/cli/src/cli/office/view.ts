@@ -1,8 +1,9 @@
 /**
  * The office view: an OpenTUI wrapper around the pure office core. It owns the canvas renderable,
  * the frame loop that steps and paints the scene, the mouse mapping (terminal cell → logical
- * pixel), the inspector row and the todo-board overlay. Everything that decides *what happens*
- * lives in scene.ts and pointer.ts; this file only feeds them input and shows the result.
+ * pixel), the inspector row and the two overlays (the todo board and the station picker).
+ * Everything that decides *what happens* lives in scene.ts and pointer.ts; this file only feeds
+ * them input and shows the result.
  */
 
 import {
@@ -20,6 +21,7 @@ import {
 	type TextChunk,
 	TextRenderable,
 } from "@opentui/core"
+import { truncate } from "../format"
 import { createCanvas, flushHalfBlocks, hexToInt, type PixelCanvas } from "../pixels"
 import {
 	ACCENT,
@@ -46,6 +48,7 @@ import {
 	type ActorInput,
 	actorById,
 	createOffice,
+	DESK_INSET,
 	endDrag,
 	layoutOffice,
 	leave as leaveActor,
@@ -56,8 +59,9 @@ import {
 	sendToStation,
 	stepOffice,
 	syncActors,
+	WALL_H,
 } from "./scene"
-import type { Station } from "./stations"
+import { type LibraryEntry, type Station, stationDetail } from "./stations"
 
 /** The scale grows by one for every 88 columns and 44 rows of room. */
 const COLS_PER_SCALE = 88
@@ -73,10 +77,25 @@ const IDLE_HINT = "drag an agent onto a station · out of the office to dismiss"
 const TOO_SMALL = "enlarge the window to enter the office"
 /** MouseButton.LEFT */
 const LEFT_BUTTON = 0
+/** The station picker is a card over the room, no wider than this and no narrower, if the window lets it. */
+const PICKER_MAX_W = 84
+const PICKER_MIN_W = 40
+/** Rows the picker spends on its title, its footer and its padding. */
+const PICKER_CHROME = 4
+/** What an enabled station says in the picker when the room has no slot left for it. */
+const NO_ROOM = "no room — enlarge the window"
+
+/** What the user did in the station picker. */
+export type PickerEvent =
+	| { type: "pick"; index: number }
+	/** A click beside the card: put it away. */
+	| { type: "close" }
 
 export interface OfficeViewDeps {
 	/** Something the user did in the office that the app has to carry out. */
 	onEffect: (effect: OfficeEffect) => void
+	/** A click in the station picker: the row to toggle, or the room beside it. */
+	onPicker?: (event: PickerEvent) => void
 }
 
 export interface OfficeView {
@@ -102,6 +121,12 @@ export interface OfficeView {
 	station(hotkey: number): OfficeEffect | null
 	/** Show or hide the todo board overlay. */
 	toggleBoard(): void
+	/** Swap the stations in the room without moving anyone: the user switched some on or off. */
+	setStations(stations: Station[]): void
+	/** Open the station picker over the room, or refresh it: one row per entry, `cursor`'s lit. */
+	showPicker(entries: readonly LibraryEntry[], cursor: number): void
+	/** Put the station picker away. */
+	hidePicker(): void
 }
 
 /**
@@ -141,6 +166,87 @@ export function cellToPixel(
 	scale: number,
 ): { px: number; py: number } {
 	return { px: Math.floor(cellX / scale), py: Math.floor((cellY * 2 + 1) / scale) }
+}
+
+/** Where the station picker sits and how big it is: `rows` is how many stations it lists at once. */
+export interface PickerGeometry {
+	left: number
+	top: number
+	width: number
+	height: number
+	rows: number
+}
+
+/**
+ * The station picker over a stage of `cols × rows` cells drawn at `scale`: centred, as wide as the
+ * room between the side columns' tiles allows, starting under the wall so the tiles being switched
+ * on and off stay in view, and as tall as its `count` stations need (or as the window has).
+ */
+export function pickerGeometry(
+	cols: number,
+	rows: number,
+	scale: number,
+	count: number,
+): PickerGeometry {
+	const strip = DESK_INSET * scale + 1
+	const width = Math.min(PICKER_MAX_W, Math.max(Math.min(PICKER_MIN_W, cols), cols - 2 * strip))
+	const wall = Math.ceil((WALL_H * scale) / 2)
+	const want = count + PICKER_CHROME
+	// a window too short for the wall and a usable card gives up the wall's view first
+	const top = Math.max(0, Math.min(wall + 1, rows - Math.min(want, 9)))
+	const height = Math.max(1, Math.min(want, rows - top))
+	return {
+		left: Math.floor((cols - width) / 2),
+		top,
+		width,
+		height,
+		rows: Math.max(1, height - PICKER_CHROME),
+	}
+}
+
+/**
+ * The first station a `rows`-tall window over `count` of them shows, so that `cursor` is inside
+ * the window while it moves as little as possible from `top`.
+ */
+export function pickerWindow(top: number, cursor: number, rows: number, count: number): number {
+	const last = Math.max(0, count - rows)
+	let next = top
+	if (cursor < next) next = cursor
+	else if (cursor >= next + rows) next = cursor - rows + 1
+	return Math.max(0, Math.min(last, next))
+}
+
+/** One line of the station picker, as text: the inks are the painter's business. */
+export interface PickerRow {
+	mark: "[x]" | "[ ]"
+	label: string
+	icon: string
+	detail: string
+	/** On, but the room has no slot left for it. */
+	crowded: boolean
+}
+
+/**
+ * The row for one station in a card `width` columns wide: `[x] lint      broom      Run the…`.
+ * `placed` says whether the room has a slot for it; `widths` pads the label and icon columns so
+ * the rows line up. What does not fit is cut with an ellipsis.
+ */
+export function pickerRow(
+	entry: LibraryEntry,
+	placed: boolean,
+	widths: { label: number; icon: number },
+	width: number,
+): PickerRow {
+	const crowded = entry.enabled && !placed
+	const room = width - (3 + 1 + widths.label + 1 + widths.icon + 1)
+	const detail = crowded ? NO_ROOM : stationDetail(entry.station)
+	return {
+		mark: entry.enabled ? "[x]" : "[ ]",
+		label: entry.station.label.padEnd(widths.label),
+		icon: entry.station.icon.padEnd(widths.icon),
+		detail: room > 0 ? truncate(detail, room) : "",
+		crowded,
+	}
 }
 
 const rgbaCache = new Map<number, RGBA>()
@@ -263,6 +369,48 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 	board.add(boardList)
 	stage.add(board)
 
+	// The station picker: a card over the room that lists every station of the library, a window
+	// of its rows at a time. The room underneath stays in view and re-lays out as stations switch.
+	const picker = new BoxRenderable(renderer, {
+		id: "officePicker",
+		position: "absolute",
+		zIndex: 11,
+		flexDirection: "column",
+		paddingLeft: 2,
+		paddingRight: 2,
+		paddingTop: 1,
+		paddingBottom: 1,
+		backgroundColor: SURFACE,
+		visible: false,
+		// the wheel moves the window over the list, not the cursor
+		onMouseScroll: (e) => {
+			e.stopPropagation()
+			const direction = e.scroll?.direction
+			if (direction === "up" || direction === "down") scrollPicker(direction === "up" ? -1 : 1)
+		},
+	})
+	const pickerLine = (id: string) =>
+		new TextRenderable(renderer, {
+			id,
+			content: "",
+			flexShrink: 0,
+			height: 1,
+			wrapMode: "none",
+			truncate: true,
+			selectable: false,
+		})
+	const pickerTitle = pickerLine("officePickerTitle")
+	const pickerList = new BoxRenderable(renderer, {
+		id: "officePickerList",
+		flexDirection: "column",
+		flexGrow: 1,
+	})
+	const pickerFoot = pickerLine("officePickerFoot")
+	picker.add(pickerTitle)
+	picker.add(pickerList)
+	picker.add(pickerFoot)
+	stage.add(picker)
+
 	let stations: Station[] = []
 	let pairPrompt: string | null = null
 	let inputs: ActorInput[] = []
@@ -283,6 +431,12 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 	let tint = BG
 	let inspectorKey = ""
 	let seq = 0
+	let pickerOpen = false
+	let pickerEntries: readonly LibraryEntry[] = []
+	let pickerCursor = 0
+	/** The first station the picker shows. */
+	let pickerTop = 0
+	const pickerRows: { box: BoxRenderable; text: TextRenderable }[] = []
 
 	function fitStage(): void {
 		const w = stage.width
@@ -292,6 +446,7 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 		wantRows = h
 		canvasNode.width = w
 		canvasNode.height = h
+		paintPicker()
 	}
 
 	/** Lay the room out for the canvas buffer's current size, keeping the cast when there is one. */
@@ -304,17 +459,18 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 		if (!layout) {
 			state = null
 			canvas = null
-			dirty = true
-			return
-		}
-		canvas = createCanvas(geometry.w, geometry.h, bgInt)
-		if (state) {
-			relayout(state, layout)
 		} else {
-			state = createOffice(layout)
-			syncActors(state, inputs, Date.now())
+			canvas = createCanvas(geometry.w, geometry.h, bgInt)
+			if (state) {
+				relayout(state, layout)
+			} else {
+				state = createOffice(layout)
+				syncActors(state, inputs, Date.now())
+			}
 		}
 		dirty = true
+		// which stations the room has a slot for may have changed
+		paintPicker()
 	}
 
 	// --- mouse ---------------------------------------------------------------------
@@ -329,6 +485,11 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 		e.stopPropagation()
 		// only the left button acts; moves and leaves carry no button of their own
 		if ((type === "down" || type === "drag" || type === "up") && e.button !== LEFT_BUTTON) return
+		// the room is not live under the picker: a click beside the card puts the card away
+		if (pickerOpen) {
+			if (type === "down") deps.onPicker?.({ type: "close" })
+			return
+		}
 		// the scene is still dissolving in (or out): nothing to grab yet
 		if (!state || reveal < 1) return
 		const effect = pointer(state, toPointer(type, e), pairPrompt)
@@ -408,6 +569,11 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 	}
 
 	function inspectorChunks(): TextChunk[] {
+		const choice = pickerOpen ? pickerEntries[pickerCursor] : undefined
+		if (choice) {
+			const what = oneLine(stationDetail(choice.station))
+			return [bold(fg(FG)(choice.station.label)), fg(FG_MUTED)(` · ${what}`)]
+		}
 		const st = state
 		if (!st) return [fg(FG_DIM)("")]
 		if (st.drag) {
@@ -491,6 +657,113 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 		}
 	}
 
+	// --- station picker ------------------------------------------------------------
+	function pickRow(i: number, e: MouseEvent): void {
+		e.stopPropagation()
+		if (e.button === LEFT_BUTTON) deps.onPicker?.({ type: "pick", index: pickerTop + i })
+	}
+
+	/** Keep exactly `count` rows in the list: one clickable line per station the card shows. */
+	function ensurePickerRows(count: number): void {
+		while (pickerRows.length < count) {
+			const i = pickerRows.length
+			const box = new BoxRenderable(renderer, {
+				id: `picker-row-${i}`,
+				flexDirection: "column",
+				flexShrink: 0,
+				height: 1,
+				onMouseDown: (e) => pickRow(i, e),
+			})
+			const text = new TextRenderable(renderer, {
+				id: `picker-text-${i}`,
+				content: "",
+				wrapMode: "none",
+				truncate: true,
+				selectable: false,
+			})
+			box.add(text)
+			pickerList.add(box)
+			pickerRows.push({ box, text })
+		}
+		while (pickerRows.length > count) pickerRows.pop()?.box.destroy()
+	}
+
+	/**
+	 * Fit the card to the stage as it is now and paint the stations its window shows; `follow`
+	 * slides the window so the cursor is in it (the wheel paints without).
+	 */
+	function paintPicker(follow = true): void {
+		if (!pickerOpen) return
+		const count = pickerEntries.length
+		const geometry = pickerGeometry(stage.width, stage.height, scale, count)
+		picker.left = geometry.left
+		picker.top = geometry.top
+		picker.width = geometry.width
+		picker.height = geometry.height
+		ensurePickerRows(geometry.rows)
+		if (follow) pickerTop = pickerWindow(pickerTop, pickerCursor, geometry.rows, count)
+
+		// once the room exists, a station switched on without a slot says so
+		const placed = state ? new Set(state.layout.stations.map((s) => s.station.id)) : null
+		const widths = {
+			label: Math.min(12, Math.max(1, ...pickerEntries.map((e) => e.station.label.length))),
+			icon: Math.max(1, ...pickerEntries.map((e) => e.station.icon.length)),
+		}
+		pickerRows.forEach((row, i) => {
+			const at = pickerTop + i
+			const entry = pickerEntries[at]
+			row.box.backgroundColor = at === pickerCursor ? SURFACE_HI : SURFACE
+			if (!entry) {
+				row.text.content = ""
+				return
+			}
+			const line = pickerRow(
+				entry,
+				placed?.has(entry.station.id) ?? true,
+				widths,
+				geometry.width - 4,
+			)
+			const on = entry.enabled
+			row.text.content = new StyledText([
+				on ? bold(fg(ACCENT)(line.mark)) : fg(FG_DIM)(line.mark),
+				on ? bold(fg(FG)(` ${line.label} `)) : fg(FG_MUTED)(` ${line.label} `),
+				fg(FG_DIM)(`${line.icon} `),
+				fg(line.crowded ? WARN : on ? FG_MUTED : FG_DIM)(line.detail),
+			])
+		})
+		const onCount = pickerEntries.filter((e) => e.enabled).length
+		pickerTitle.content = new StyledText([
+			bold(fg(FG)("stations")),
+			fg(FG_DIM)(`  ${onCount} of ${count} on`),
+		])
+		const below = Math.max(0, count - pickerTop - pickerRows.length)
+		const more = [pickerTop > 0 ? `↑ ${pickerTop} more` : "", below > 0 ? `↓ ${below} more` : ""]
+		pickerFoot.content = new StyledText([fg(FG_DIM)(more.filter(Boolean).join("  "))])
+	}
+
+	function scrollPicker(delta: number): void {
+		const last = Math.max(0, pickerEntries.length - pickerRows.length)
+		const next = Math.max(0, Math.min(last, pickerTop + delta))
+		if (next === pickerTop) return
+		pickerTop = next
+		paintPicker(false)
+	}
+
+	function hidePicker(): void {
+		if (!pickerOpen) return
+		pickerOpen = false
+		picker.visible = false
+		refreshChrome()
+	}
+
+	/** Let go of whatever the pointer holds: a held agent walks back to its desk. */
+	function abortDrag(): void {
+		if (!state) return
+		const held = endDrag(state)
+		if (held) returnHome(state, held)
+		state.press = null
+	}
+
 	// --- frame loop ----------------------------------------------------------------
 	async function tick(deltaMs: number): Promise<void> {
 		if (!active) return
@@ -515,6 +788,7 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 			builtRows = 0
 			boardOpen = false
 			board.visible = false
+			hidePicker()
 			dirty = true
 			if (active) return
 			active = true
@@ -526,13 +800,10 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 				active = false
 				renderer.removeFrameCallback(tick)
 			}
-			if (state) {
-				const held = endDrag(state)
-				if (held) returnHome(state, held)
-				state.press = null
-			}
+			abortDrag()
 			boardOpen = false
 			board.visible = false
+			hidePicker()
 			node.backgroundColor = BG
 			tint = BG
 		},
@@ -605,5 +876,28 @@ export function createOfficeView(renderer: CliRenderer, deps: OfficeViewDeps): O
 		},
 
 		toggleBoard,
+
+		setStations(next) {
+			stations = next
+			if (builtCols > 0 && builtRows > 0) rebuild(builtCols, builtRows)
+			dirty = true
+			refreshChrome()
+		},
+
+		showPicker(entries, cursor) {
+			pickerEntries = entries
+			pickerCursor = Math.max(0, Math.min(entries.length - 1, cursor))
+			if (!pickerOpen) {
+				pickerOpen = true
+				abortDrag()
+				if (boardOpen) toggleBoard()
+				picker.visible = true
+			}
+			paintPicker()
+			dirty = true
+			refreshChrome()
+		},
+
+		hidePicker,
 	}
 }

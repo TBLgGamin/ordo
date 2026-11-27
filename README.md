@@ -101,33 +101,58 @@ The command center shows saved sessions, their panes and daemon activity. Keys a
 
 Press `o` in an open session and the command center turns into a pixel-art office: every pane is a character at its own desk, doing what its agent is doing (thinking, editing a file, running a command, reading, searching, working the todo board or waiting for your answer). `o` or `Esc` goes back to the activity log.
 
-Drag a character to act on its pane:
+Stations are small tiles along the walls, each with a label and, for the first nine, a number key. Drag a character onto one and it walks over and uses it (sips from the mug, lifts the phone, reads the book, sweeps with the broom) while the tile reacts. What the station does with its pane:
 
 | Drop it on | What happens |
 | --- | --- |
 | Outside the room, or the door (`dismiss`) | Asks before ending the pane's shell for good |
 | The mug (`pause`) | Interrupts the agent with Ctrl+C |
 | The red phone (`ask`) | Lets you type a prompt for the agent |
-| `todos`, `run tests`, `save work`, `review` | Sends that station's prompt to the agent's CLI |
+| Any other station (`tests`, `save`, `lint`, ...) | Sends that station's prompt to the agent's CLI |
 | Another character's desk | Tells the agent to sync with that neighbour over ordo's tools |
 
 Plain shells are not agents, so they only take the door, the mug and the phone. A double click on a character brings its terminal window to the front, and a click on the wall's todo board lists every agent's tasks.
 
-The keyboard does the same: `←`/`→` select a character, `↵` focuses its window, `1`-`9` send it to a station, `p` prompts it, `i` interrupts it, `x` dismisses it, `b` shows the todo board, `a` adds a pane.
+The keyboard does the same: `←`/`→` select a character, `↵` focuses its window, `1`-`9` send it to a station, `p` prompts it, `i` interrupts it, `x` dismisses it, `b` shows the todo board, `s` opens the station picker, `a` adds a pane.
 
-Stations come from `office.json` in ordo's data directory (`%APPDATA%\ordo\office.json` on Windows, see [Configuration](#configuration) for the other systems). An entry changes a built-in station by `id` (`door`, `board`, `coffee`, `tests`, `megaphone`, `ship`, `review`, and `pair` for the desk-to-desk prompt) or, with a `prompt`, adds a new one:
+#### Station library
+
+ordo ships sixteen stations: the door, the mug and the phone from the table above, and thirteen that send a prompt. Eleven are on from the start. Switch any of them on or off from inside the office, no file editing needed:
+
+| Station | Asks the agent to | On |
+| --- | --- | --- |
+| `todos` | write or update its task list and report it with ordo's `set_status` | yes |
+| `tests` | run the project's tests and fix failures until they pass | yes |
+| `save` | commit its finished work (no push) | yes |
+| `review` | review its own uncommitted changes | yes |
+| `lint` | run the linter and formatter and fix everything they report | yes |
+| `docs` | update the documentation for its changes | yes |
+| `plan` | write a short step-by-step plan, then carry on | yes |
+| `summary` | summarize what is done, what is in progress and what is left | yes |
+| `fix` | find and fix the root cause of the failure it last hit | no |
+| `refactor` | simplify what it just wrote without changing behaviour | no |
+| `explain` | explain what it changed and why | no |
+| `open PR` (id `pr`) | push a branch and open a pull request | no |
+| `deps` | check for outdated or vulnerable dependencies and update them safely | no |
+
+Press `s` in the office to open the **station picker**. Every station, the door, the board, the mug and the phone included, is listed with `[x]` or `[ ]`, its label, its icon and the first line of its prompt. `↑`/`↓` move, `Space` or `↵` switch the one under the cursor on or off, a click on a row does the same, and `Esc` or `s` closes it. The room lays itself out again at once, and the choice is saved to `office.json`. The window decides how many stations fit; the picker marks one that is on but has no room, and the first nine tiles in the room (the board first) get the keys `1`-`9`.
+
+#### office.json
+
+Stations and their prompts live in `office.json` in ordo's data directory (`%APPDATA%\ordo\office.json` on Windows, see [Configuration](#configuration) for the other systems). The picker writes its choices there as `{ "id": ..., "enabled": ... }` entries and keeps everything else in the file as it was; you can edit it by hand too. An entry changes a library station by `id` (`door`, `board`, `coffee`, `tests`, `megaphone`, `ship`, `review`, `lint`, `docs`, `plan`, `summary`, `fix`, `refactor`, `explain`, `pr`, `deps`, and `pair` for the desk-to-desk prompt) or, with a `prompt`, adds a station of your own:
 
 ```json
 {
   "stations": [
     { "id": "tests", "prompt": "Run bun run ci and fix every failure." },
-    { "id": "docs", "label": "docs", "icon": "book", "prompt": "Update the docs for your changes." },
+    { "id": "refactor", "enabled": true },
+    { "id": "changelog", "label": "log", "icon": "note", "prompt": "Update the changelog for your changes." },
     { "id": "review", "enabled": false }
   ]
 }
 ```
 
-Entries may set `label` (up to 12 characters), `icon`, `prompt` and `enabled`; `{name}` and `{other}` in a prompt stand for the dropped agent and the desk's owner. `door`, `coffee` and `megaphone` only take `label` and `enabled`, and `pair` only `prompt` and `enabled`. A broken file is reported in the log and the defaults are used.
+Entries may set `label` (up to 12 characters; the library keeps to 8, since tiles are small), `icon`, `prompt` and `enabled`; `{name}` and `{other}` in a prompt stand for the dropped agent and the desk's owner. `enabled` switches a station of the library or of your own on or off; an entry that gives a library station its own `prompt` defines it, so it is on unless it says `"enabled": false`. `icon` is one of `door`, `coffee`, `megaphone`, `board`, `tests`, `review`, `ship`, `note`, `book`, `bug`, `rocket`, `wrench`, `chat`, `star`, `broom`, `bulb`, `map`, `mail`, `box` or `scroll`. `door`, `coffee` and `megaphone` only take `label` and `enabled`, and `pair` only `prompt` and `enabled`. A broken file is reported in the log and the defaults are used; the picker leaves a file it cannot read as it is, warns, and keeps the change for that visit only.
 
 ### Command line
 

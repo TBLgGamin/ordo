@@ -31,7 +31,8 @@ function withRows(rows: readonly string[], changes: Readonly<Record<number, stri
 
 /**
  * h hair · s skin · e eye · c shirt (the pane colour) · d shirt shade (sleeves) · p trousers ·
- * b shoes · w cup. Frames are written out whole: easier to read and retouch than pixel patches.
+ * b shoes · w cup or paper · t handset. Frames are written out whole: easier to read and retouch
+ * than pixel patches.
  */
 const STAND: readonly string[] = [
 	"..hhhh..",
@@ -116,6 +117,35 @@ const CHARACTER: Record<Pose, readonly [readonly string[], readonly string[]]> =
 			9: "..b..b..",
 		}),
 	],
+	// handset to the ear; the mouth moves while it talks
+	phone: [
+		withRows(STAND, {
+			1: ".hhhhhht",
+			2: ".hhsssht",
+			3: ".sessest",
+			4: "..ssssds",
+			5: ".dccccd.",
+			6: "sdcccc..",
+		}),
+		withRows(STAND, {
+			1: ".hhhhhht",
+			2: ".hhsssht",
+			3: ".sessest",
+			4: "..sessds",
+			5: ".dccccd.",
+			6: "sdcccc..",
+		}),
+	],
+	// a page (book, map, printout) held open at the chest; the page turns
+	read: [
+		withRows(STAND, { 5: ".dwwwwd.", 6: "swwwwwws" }),
+		withRows(STAND, { 5: ".dwwdwd.", 6: "swwwdwws" }),
+	],
+	// both hands on a broom or a tool, working it side to side
+	sweep: [
+		withRows(STAND, { 6: "sdccccd.", 7: "s.cccc..", 8: ".pp..pp.", 9: ".b....b." }),
+		withRows(STAND, { 6: ".dccccds", 7: "..cccc.s", 8: ".pp..pp.", 9: ".b....b." }),
+	],
 }
 
 /** The 8 × 10 rows of one character frame (`frame` 0 or 1). */
@@ -148,6 +178,7 @@ export function characterPalette(id: string, shirt: number): Record<string, numb
 		p: 0x3a3f4b,
 		b: 0x4b4b55,
 		w: 0xededed,
+		t: 0xc65454,
 	}
 }
 
@@ -234,221 +265,386 @@ export function artPalette(accent: number, accentBright: number): Record<string,
 	}
 }
 
+/** Station tiles are 8 × 8 logical pixels. */
+export const STATION_SIZE = 8
+/** A station in use alternates its two `active` frames this often. */
+export const STATION_ANIM_MS = 300
+
+/** One station's art: at rest, the two frames while an agent uses it, and the agent's pose then. */
+export interface StationArt {
+	idle: readonly string[]
+	active: readonly [readonly string[], readonly string[]]
+	pose: Pose
+}
+
+function art(
+	idle: readonly string[],
+	a: Record<number, string>,
+	b: Record<number, string>,
+	pose: Pose,
+): StationArt {
+	return { idle, active: [withRows(idle, a), withRows(idle, b)], pose }
+}
+
 /**
- * 12 × 12 station art standing on its bottom row: on the floor in the side columns, against the
- * wall in the wall slots. Each one is the everyday symbol for what the station does (a mug for a
- * break, a ticked clipboard for checking, a floppy disk for saving, a magnifier for review, a
- * phone for asking), drawn as an object in the room. Few colours, solid silhouettes: at two
- * pixels per terminal cell anything finer turns to noise.
+ * 8 × 8 station art standing on its bottom row, keys as in `artPalette`. Each station is the
+ * everyday object for what it does, and reacts while an agent uses it: the agent picks the mug up
+ * (`sip`), lifts the handset (`phone`), ticks the clipboard, the floppy's bar fills, the
+ * magnifier moves over the page, the bulb lights up. Few colours, solid shapes: at two pixels per
+ * terminal cell anything finer turns to noise.
  */
-export const ICONS: Record<IconName, readonly string[]> = {
-	door: [
-		"..GGGGGGGG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-		"..GBBBBBaG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-		"..GBBBBBBG..",
-	],
-	// pause: a steaming mug on a side table
-	coffee: [
-		"...L..L.....",
-		"....L..L....",
-		"...L..L.....",
-		"..wwwwww....",
-		"..wBBBBwww..",
-		"..wwwwww.w..",
-		"..wwwwwwww..",
-		"...wwwww....",
-		"bbbbbbbbbbbb",
-		".B........B.",
-		".B........B.",
-		".B........B.",
-	],
-	// ask: an old red telephone on a side table
-	megaphone: [
-		"............",
-		"............",
-		"..RRRRRRRR..",
-		".RRRrrrrRRR.",
-		".RR.rrrr.RR.",
-		"...rrrrrr...",
-		"..rrrwwrrr..",
-		"..rrrwwrrr..",
-		"bbbbbbbbbbbb",
-		".B........B.",
-		".B........B.",
-		".B........B.",
-	],
-	// whiteboard on an easel
-	board: [
-		"............",
-		".GGGGGGGGGG.",
-		".GwwwwwwwwG.",
-		".GwwwwwwwwG.",
-		".GwwwwwwwwG.",
-		".GwwwwwwwwG.",
-		".GGGGGGGGGG.",
-		"..G......G..",
-		"..G......G..",
-		"..G......G..",
-		".G........G.",
-		".G........G.",
-	],
-	// run tests: a clipboard with every item ticked
-	tests: [
-		"....LLLL....",
-		"..bbLLLLbb..",
-		"..bwwwwwwb..",
-		"..bwwnwwwb..",
-		"..bnnwdddb..",
-		"..bwwwwwwb..",
-		"..bwwnwwwb..",
-		"..bnnwdddb..",
-		"..bwwwwwwb..",
-		"..bwwnwwwb..",
-		"..bnnwdddb..",
-		"..bbbbbbbb..",
-	],
-	// review: a magnifying glass over a page
-	review: [
-		"wwwwwwww....",
-		"wddddddw....",
-		"wwwwwwww....",
-		"wddwwLLLL...",
-		"wdddLvvvvL..",
-		"wwwwLvvvvL..",
-		"wdddLvvvvL..",
-		"wwwwLvvvvL..",
-		"wdddwLLLLb..",
-		"wwwwwwww.bb.",
-		"..........bb",
-		"............",
-	],
-	// save work (commit): the floppy disk everyone knows as "save"
-	ship: [
-		"............",
-		".UULLLLLUU..",
-		".UULLKLLUUU.",
-		".UULLLLLUUU.",
-		".UUUUUUUUUU.",
-		".UwwwwwwwwU.",
-		".UwddddddwU.",
-		".UwwwwwwwwU.",
-		".UwddddddwU.",
-		".UwwwwwwwwU.",
-		".UUUUUUUUUU.",
-		"............",
-	],
-	// filing cabinet
-	note: [
-		"..LLLLLLLL..",
-		"..LGGGGGGL..",
-		"..LGGKKGGL..",
-		"..LGGGGGGL..",
-		"..LLLLLLLL..",
-		"..LGGGGGGL..",
-		"..LGGKKGGL..",
-		"..LGGGGGGL..",
-		"..LLLLLLLL..",
-		"..LGGGGGGL..",
-		"..LGGKKGGL..",
-		"..LLLLLLLL..",
-	],
-	// bookshelf
-	book: [
-		"BBBBBBBBBBBB",
-		"BUUoKRRUoKKB",
-		"BUUoKRRUoKKB",
-		"BBBBBBBBBBBB",
-		"BKoRRUUKoUUB",
-		"BKoRRUUKoUUB",
-		"BBBBBBBBBBBB",
-		"BRRUoKKRRoKB",
-		"BRRUoKKRRoKB",
-		"BBBBBBBBBBBB",
-		"B..........B",
-		"B..........B",
-	],
-	// fire extinguisher: for putting out bugs
-	bug: [
-		"............",
-		".....KK.....",
-		"....KKKKK...",
-		".....RR..K..",
-		"....RRRR.K..",
-		"....RRRR....",
-		"....RwwR....",
-		"....RwwR....",
-		"....RRRR....",
-		"....RRRR....",
-		"....RRRR....",
-		"....KKKK....",
-	],
-	// the big red launch button on its pedestal
-	rocket: [
-		"............",
-		"............",
-		"............",
-		"....rrrr....",
-		"...RRRRRR...",
-		"..LLLLLLLL..",
-		"...GGGGGG...",
-		"...GGGGGG...",
-		"...GGGGGG...",
-		"...GGGGGG...",
-		"...GGGGGG...",
-		"..LLLLLLLL..",
-	],
-	// toolbox
-	wrench: [
-		"............",
-		"............",
-		"............",
-		"............",
-		"....KKKK....",
-		"....K..K....",
-		".RRRRRRRRRR.",
-		".RRRRRRRRRR.",
-		".KKKKKKKKKK.",
-		".RRRRKKRRRR.",
-		".RRRRRRRRRR.",
-		".RRRRRRRRRR.",
-	],
-	// sofa
-	chat: [
-		"............",
-		"............",
-		"............",
-		"............",
-		"..UUUUUUUU..",
-		"..UUUUUUUU..",
-		"..UUUUUUUU..",
-		"UUuuuuuuuuUU",
-		"UUuuuuuuuuUU",
-		"UUUUUUUUUUUU",
-		".K........K.",
-		"............",
-	],
-	// trophy on a plinth
-	star: [
-		"............",
-		"...YYYYYY...",
-		".YYyyyyyyYY.",
-		".Y.yyyyyy.Y.",
-		"..YyyyyyyY..",
-		"....yyyy....",
-		".....yy.....",
-		".....yy.....",
-		"....YYYY....",
-		"...BBBBBB...",
-		"...BBBBBB...",
-		"...BBBBBB...",
-	],
+export const STATION_ART: Record<IconName, StationArt> = {
+	door: art(
+		[
+			".GGGGGG.",
+			".GBBBBG.",
+			".GBBBBG.",
+			".GBBBBG.",
+			".GBBBaG.",
+			".GBBBBG.",
+			".GBBBBG.",
+			".GBBBBG.",
+		],
+		{
+			1: ".GKBBBG.",
+			2: ".GKBBBG.",
+			3: ".GKBBBG.",
+			4: ".GKBBaG.",
+			5: ".GKBBBG.",
+			6: ".GKBBBG.",
+			7: ".GKBBBG.",
+		},
+		{
+			1: ".GKKBBG.",
+			2: ".GKKBBG.",
+			3: ".GKKBBG.",
+			4: ".GKKBaG.",
+			5: ".GKKBBG.",
+			6: ".GKKBBG.",
+			7: ".GKKBBG.",
+		},
+		"idle",
+	),
+	// pause: a steaming mug; the agent picks it up and drinks
+	coffee: art(
+		[
+			"..L.L...",
+			".L.L....",
+			".wBBBw..",
+			".wwwwwL.",
+			".wwwww.L",
+			".wwwwwL.",
+			"bbbbbbbb",
+			".B....B.",
+		],
+		{ 0: "........", 1: "........", 2: "........", 3: "........", 4: "........", 5: "..ddd..." },
+		{ 0: "........", 1: "........", 2: "........", 3: "........", 4: "........", 5: "..ddd..." },
+		"sip",
+	),
+	// ask: a red telephone; the agent lifts the handset and the dial turns
+	megaphone: art(
+		[
+			"........",
+			"........",
+			".RRRRRR.",
+			"RR....RR",
+			".rrrrrr.",
+			"rrrwwrrr",
+			"bbbbbbbb",
+			".B....B.",
+		],
+		{ 2: "........", 3: "..K..K.." },
+		{ 2: "........", 3: "..K..K..", 5: "rrwrwrrr" },
+		"phone",
+	),
+	// a small whiteboard; scribbles appear
+	board: art(
+		[
+			"GGGGGGGG",
+			"GwwwwwwG",
+			"GwwwwwwG",
+			"GwwwwwwG",
+			"GGGGGGGG",
+			".G....G.",
+			".G....G.",
+			"G......G",
+		],
+		{ 2: "GwkkwwwG" },
+		{ 2: "GwkkwkkG", 3: "GwkwwwwG" },
+		"write",
+	),
+	// run tests: a clipboard; the items get ticked green
+	tests: art(
+		[
+			"..LLLL..",
+			".bbLLbb.",
+			".bwwwwb.",
+			".bwdddb.",
+			".bwwwwb.",
+			".bwdddb.",
+			".bwwwwb.",
+			".bbbbbb.",
+		],
+		{ 3: ".bndddb." },
+		{ 3: ".bndddb.", 5: ".bndddb." },
+		"write",
+	),
+	// review: a magnifying glass over a page; it moves along the lines
+	review: art(
+		[
+			"wwwww...",
+			"wdddw...",
+			"wwwwLL..",
+			"wddLvvL.",
+			"wwwLvvL.",
+			"wddwLLb.",
+			"wwwww..b",
+			"........",
+		],
+		{ 1: "wdLLw...", 2: "wLvvL...", 3: "wLvvL...", 4: "wdLLwb..", 5: "wdddw.b.", 6: "wwwww..." },
+		{},
+		"read",
+	),
+	// save work: a floppy disk; its progress bar fills
+	ship: art(
+		[
+			"UULLLUU.",
+			"UULKLUUU",
+			"UULLLUUU",
+			"UUUUUUUU",
+			"UwwwwwwU",
+			"UwddddwU",
+			"UwwwwwwU",
+			"UUUUUUUU",
+		],
+		{ 5: "UwnnddwU" },
+		{ 5: "UwnnnnwU" },
+		"type",
+	),
+	// a sticky-note pad; a line is written
+	note: art(
+		[
+			"........",
+			".yyyyyy.",
+			".ydddyy.",
+			".yyyyyy.",
+			".yyyyyy.",
+			".yyyyyy.",
+			".yyyyYY.",
+			"........",
+		],
+		{ 4: ".yddkyy." },
+		{ 4: ".ydddky." },
+		"write",
+	),
+	// docs: a book on a stand; the agent takes it to read
+	book: art(
+		[
+			"........",
+			"........",
+			".UUUUU..",
+			".UwwwU..",
+			".UUUUU..",
+			".UUUUUw.",
+			"bbbbbbbb",
+			".B....B.",
+		],
+		{ 2: "........", 3: "........", 4: "........", 5: "........" },
+		{ 2: "........", 3: "........", 4: "........", 5: "........" },
+		"read",
+	),
+	// fix: a fire extinguisher; it sprays
+	bug: art(
+		[
+			"...KK...",
+			"..KKKKK.",
+			"...RR..K",
+			"..RRRR..",
+			"..RwwR..",
+			"..RRRR..",
+			"..RRRR..",
+			"..KKKK..",
+		],
+		{ 0: "...KK.w.", 1: "..KKKKKw" },
+		{ 0: "...KK..w", 1: "..KKKKK.", 2: "...RR.wK" },
+		"sweep",
+	),
+	// a big red button; it goes down and lights up
+	rocket: art(
+		[
+			"........",
+			"..rrrr..",
+			".RRRRRR.",
+			"LLLLLLLL",
+			".GGGGGG.",
+			".GGGGGG.",
+			".GGGGGG.",
+			"LLLLLLLL",
+		],
+		{ 1: "........", 2: ".RrrrrR." },
+		{ 0: ".y....y.", 1: "........", 2: ".RrrrrR." },
+		"type",
+	),
+	// refactor: a toolbox; the wrench comes out
+	wrench: art(
+		[
+			"........",
+			"........",
+			"...KK...",
+			"..K..K..",
+			"RRRRRRRR",
+			"KKKKKKKK",
+			"RRRKKRRR",
+			"RRRRRRRR",
+		],
+		{ 1: "..L.L...", 2: "..LLL...", 3: "...L....", 4: "RRRLRRRR" },
+		{ 2: "........", 3: "........", 4: "RKKKKKKR" },
+		"sweep",
+	),
+	// a sofa; the talk shows as dots above it
+	chat: art(
+		[
+			"........",
+			"........",
+			".UUUUUU.",
+			".UUUUUU.",
+			"UuuuuuuU",
+			"UUUUUUUU",
+			".K....K.",
+			"........",
+		],
+		{ 0: "..w.w..." },
+		{ 0: ".w.w.w.." },
+		"idle",
+	),
+	// a trophy; it glints
+	star: art(
+		[
+			".YYYYYY.",
+			"YyyyyyyY",
+			"Y.yyyy.Y",
+			"..yyyy..",
+			"...yy...",
+			"...yy...",
+			"..YYYY..",
+			".BBBBBB.",
+		],
+		{ 1: "YywyyyyY" },
+		{ 1: "YyyyywyY" },
+		"raise",
+	),
+	// lint: a broom; the agent takes it and sweeps up dust
+	broom: art(
+		[
+			"......b.",
+			".....b..",
+			"....b...",
+			"...b....",
+			"..b.....",
+			".YYY....",
+			"YYYYY...",
+			"YYYYY...",
+		],
+		{
+			0: "........",
+			1: "........",
+			2: "........",
+			3: "........",
+			4: "........",
+			5: "........",
+			6: ".L..L...",
+			7: "..L....L",
+		},
+		{
+			0: "........",
+			1: "........",
+			2: "........",
+			3: "........",
+			4: "........",
+			5: "........",
+			6: ".L....L.",
+			7: "....L...",
+		},
+		"sweep",
+	),
+	// explain: a light bulb; it lights up
+	bulb: art(
+		[
+			"..LLL...",
+			".L...L..",
+			".L...L..",
+			"..L.L...",
+			"..GGG...",
+			"...G....",
+			"...G....",
+			".GGGGG..",
+		],
+		{ 0: "..yyy...", 1: ".yyyyy..", 2: ".yyyyy..", 3: "..yYy..." },
+		{ 0: "Y.yyy.Y.", 1: ".yyyyy..", 2: ".yyyyy..", 3: "..yYy..." },
+		"raise",
+	),
+	// plan: a map; the route gets drawn on it
+	map: art(
+		[
+			"........",
+			"TTTTTTT.",
+			"TnnTTuT.",
+			"TnTTuuT.",
+			"TTTuTTT.",
+			"TTuTTnT.",
+			"TTTTTnT.",
+			"........",
+		],
+		{ 3: "TnTrTuT." },
+		{ 3: "TnTrTuT.", 4: "TTrTrTT." },
+		"write",
+	),
+	// open PR: a mailbox; the letter goes in and the flag goes up
+	mail: art(
+		[
+			"........",
+			".UUUU...",
+			"UUUUUUR.",
+			"UKKKKUR.",
+			"UUUUUU..",
+			"...b....",
+			"...b....",
+			"..bbb...",
+		],
+		{ 0: "......RR", 1: ".UUUU.R.", 2: "UUUUUU..", 3: "UKwwKU.." },
+		{ 0: "......RR", 1: ".UUUU.R.", 2: "UUUUUU..", 3: "UKKKKU.." },
+		"raise",
+	),
+	// deps: a cardboard box; it opens and something comes out
+	box: art(
+		[
+			"........",
+			"........",
+			"OOOOOOOO",
+			"oooTTooo",
+			"oooTTooo",
+			"oooTTooo",
+			"oooTTooo",
+			"OOOOOOOO",
+		],
+		{ 0: "...uu...", 1: "O..uu..O", 2: "OOKKKKOO", 3: "oooooooo" },
+		{ 1: "O......O", 2: "OOKuuKOO", 3: "oooooooo" },
+		"sweep",
+	),
+	// summary: a scroll; it unrolls and fills with lines
+	scroll: art(
+		[
+			"........",
+			"........",
+			".BTTTTB.",
+			"BTTTTTTB",
+			".BTTTTB.",
+			"........",
+			"bbbbbbbb",
+			".B....B.",
+		],
+		{ 1: ".TTTTTT.", 2: ".TddddT.", 3: ".TTTTTT.", 4: ".TdddTT.", 5: ".TTTTTT." },
+		{ 1: ".TTTTTT.", 2: ".TddddT.", 3: ".TTTTTT.", 4: ".TddddT.", 5: ".TTTTTT." },
+		"write",
+	),
 }

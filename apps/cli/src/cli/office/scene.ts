@@ -10,6 +10,7 @@
 import type { ActivityKind, AgentActivity, TodoItem } from "../../app/activity"
 import { parseHex } from "../../core/colors"
 import { ACCENT } from "../theme"
+import { STATION_ANIM_MS, STATION_ART, STATION_SIZE } from "./sprites"
 import type { Station } from "./stations"
 
 export interface Rect {
@@ -40,7 +41,20 @@ export interface OfficeLayout {
 	stations: StationSlot[]
 }
 
-export type Pose = "idle" | "type" | "walk" | "raise" | "write" | "sip" | "dangle"
+export type Pose =
+	| "idle"
+	| "type"
+	| "walk"
+	| "raise"
+	| "write"
+	| "sip"
+	| "dangle"
+	/** handset at the ear */
+	| "phone"
+	/** holding something open at the chest: a book, a page, a map */
+	| "read"
+	/** pushing a broom (or a tool) side to side */
+	| "sweep"
 export type Phase = "entering" | "home" | "trip" | "returning" | "leaving" | "dragged"
 /**
  * Why an actor is at a station. `activity`: what it is doing belongs there (it leaves when that
@@ -163,9 +177,22 @@ const ENTER_STAGGER_MS = 350
 
 const MIN_W = 44
 const MIN_H = 26
-const TILE = 12
-const PITCH = 14
 export const WALL_H = 12
+/** Station tiles are square; a 2 px row for the label sits under each. */
+const TILE = STATION_SIZE
+const LABEL_ROW = 2
+/** Side-column tiles are this far apart. */
+const PITCH = TILE + LABEL_ROW
+/** Where the floor's furniture starts: a 2 px gap under the wall. */
+const FLOOR_Y = WALL_H + 2
+/** Wall tiles stand clear of the wall's top edge, on the same line as the poster. */
+const WALL_TILE_Y = 2
+/** A label can be wider than its tile (10 characters under an 8 px one): a wall tile claims this much. */
+const WALL_SPAN = 10
+/** Wall tiles start this far apart, so neighbouring labels never touch whichever way they hang. */
+const WALL_PITCH = TILE + 4
+/** Desks keep this far from the side walls: the tile columns and their labels take that strip. */
+export const DESK_INSET = 12
 
 const FRAME_MS: Record<Pose, number> = {
 	idle: 600,
@@ -175,6 +202,9 @@ const FRAME_MS: Record<Pose, number> = {
 	write: 250,
 	sip: 800,
 	dangle: 200,
+	phone: 500,
+	read: 800,
+	sweep: 250,
 }
 
 function clamp(n: number, lo: number, hi: number): number {
@@ -192,9 +222,10 @@ function colorInt(hex: string | undefined): number {
 }
 
 /**
- * Lay the room out for a `w × h` logical-pixel canvas, or null when it is too small. Desks are
- * 16 × 14; with more agents than that fits they shrink to 10 × 12 ("compact"). Stations that do
- * not get a slot are left out.
+ * Lay the room out for a `w × h` logical-pixel canvas, or null when it is too small. Stations are
+ * 8 × 8 tiles with a 2 px row under them for their label: two columns hugging the side walls,
+ * then the wall either side of the chalkboard; stations that do not get a slot are left out. Desks
+ * are 16 × 14; with more agents than that fits they shrink to 10 × 12 ("compact").
  */
 export function layoutOffice(
 	w: number,
@@ -217,18 +248,23 @@ export function layoutOffice(
 
 	// Tile slots: the two side columns first (left, right, left, right, ...), then the wall.
 	const slots: Rect[] = []
-	for (let y = 14; y + TILE <= h; y += PITCH) {
+	for (let y = FLOOR_Y; y + PITCH <= h; y += PITCH) {
 		slots.push({ x: 1, y, w: TILE, h: TILE })
-		slots.push({ x: w - 13, y, w: TILE, h: TILE })
+		slots.push({ x: w - 1 - TILE, y, w: TILE, h: TILE })
 	}
-	const wallEnd = w - 14
-	if (board) {
-		for (let x = 12; x + TILE <= board.x - 2; x += PITCH) slots.push({ x, y: 0, w: TILE, h: TILE })
-		for (let x = board.x + board.w + 2; x + TILE <= wallEnd; x += PITCH) {
-			slots.push({ x, y: 0, w: TILE, h: TILE })
+	const wallRun = (from: number, to: number): void => {
+		for (let x = from; x + WALL_SPAN <= to; x += WALL_PITCH) {
+			slots.push({ x, y: WALL_TILE_Y, w: TILE, h: TILE })
 		}
+	}
+	const wallStart = poster.x + poster.w + 2
+	const wallEnd = door ? door.x - 2 : w - 2
+	if (board) {
+		wallRun(wallStart, board.x - 2)
+		// right of the board a label may hang 2 px left of its tile: keep that clear of the board too
+		wallRun(board.x + board.w + 4, wallEnd)
 	} else {
-		for (let x = 12; x + TILE <= wallEnd; x += PITCH) slots.push({ x, y: 0, w: TILE, h: TILE })
+		wallRun(wallStart, wallEnd)
 	}
 
 	const placed: StationSlot[] = []
@@ -246,10 +282,10 @@ export function layoutOffice(
 	})
 	if (doorStation && door) ordered.push({ station: doorStation, rect: door, hotkey: 0 })
 
-	// Desk area between the side columns, below the wall.
-	const areaX = 14
-	const areaY = 14
-	const areaW = w - 28
+	// Desk area between the tile columns, below the wall.
+	const areaX = DESK_INSET
+	const areaY = FLOOR_Y
+	const areaW = w - 2 * DESK_INSET
 	const areaH = h - areaY
 	const fit = (cw: number, ch: number) => ({
 		cols: Math.max(0, Math.floor(areaW / cw)),
@@ -318,6 +354,12 @@ function slotById(layout: OfficeLayout, id: string): StationSlot | undefined {
 	return layout.stations.find((s) => s.station.id === id)
 }
 
+/** The tile (not the board or the door) a trip goes to, when it goes to one. */
+function tileOf(layout: OfficeLayout, id: string): StationSlot | undefined {
+	const slot = slotById(layout, id)
+	return slot && slot.rect !== layout.board && slot.rect !== layout.door ? slot : undefined
+}
+
 /** Positions `anchor`, `anchor + 9`, `anchor - 9`, `anchor + 18`, … that keep a sprite on stage. */
 function lineXs(anchor: number, max: number): number[] {
 	const first = clamp(anchor, 0, max)
@@ -331,27 +373,34 @@ function lineXs(anchor: number, max: number): number[] {
 }
 
 /**
- * Where the `k`-th visitor (0-based, in order of arrival) of a tile, the door or a wall slot
- * stands. Side-column tiles queue outward into the room with a small y stagger; wall slots and
- * the door spread along x underneath. Positions are distinct for the first several visitors.
+ * Where the `k`-th visitor (0-based, in order of arrival) of a tile, the door or a wall tile
+ * stands. A side-column tile is used from beside it, on its room-facing side with the feet on its
+ * base line, so the visit reads as using it; more visitors queue outward into the room with a
+ * small y stagger. A wall tile is used from just under its label, in line with it; the door
+ * spreads its visitors along x. Positions are distinct for the first several visitors.
  */
 function spotAt(layout: OfficeLayout, slot: StationSlot, k: number): { x: number; y: number } {
 	const r = slot.rect
 	const maxX = Math.max(0, layout.w - ACTOR_W)
-	if (r === layout.board || r === layout.door || r.y < WALL_H) {
-		const xs = lineXs(r === layout.board || r === layout.door ? r.x + 1 : r.x + 2, maxX)
+	if (r === layout.board || r === layout.door) {
+		const xs = lineXs(r.x + 1, maxX)
 		const lap = Math.floor(k / xs.length) % 2
 		return { x: xs[k % xs.length] ?? 0, y: 10 + lap * 2 }
 	}
+	if (r.y < WALL_H) {
+		const xs = lineXs(r.x, maxX)
+		const lap = Math.floor(k / xs.length) % 2
+		return { x: xs[k % xs.length] ?? 0, y: r.y + TILE + LABEL_ROW + lap * 2 }
+	}
 	const left = r.x < layout.w / 2
-	// side-column tile: stand at its room-facing edge, half in front of it, so the visit reads
-	const anchor = left ? r.x + 7 : r.x - 3
+	const anchor = left ? r.x + TILE : r.x - ACTOR_W
 	const room = left ? maxX - anchor : anchor
 	const lanes = clamp(Math.floor(room / SPOT_STEP) + 1, 1, MAX_LANES)
 	const lane = k % lanes
 	const lap = Math.floor(k / lanes) % MAX_LAPS
 	const x = left ? anchor + lane * SPOT_STEP : anchor - lane * SPOT_STEP
-	return { x: clamp(x, 0, maxX), y: Math.max(0, r.y + 2 - (lane % 2) * 2 - lap * 4) }
+	const feet = r.y + TILE - ACTOR_H
+	return { x: clamp(x, 0, maxX), y: Math.max(0, feet - (lane % 2) * 2 - lap * 4) }
 }
 
 /** The actors on their way to or at a station, in order of arrival. */
@@ -592,8 +641,9 @@ export function syncActors(state: OfficeState, inputs: readonly ActorInput[], no
 }
 
 /**
- * Swap in a new room (window resized, desks added). Seated agents snap to their new desks;
- * anything mid-walk is re-pointed; agents that no longer fit are dropped into the overflow.
+ * Swap in a new room (window resized, desks added, stations switched on or off). Seated agents
+ * snap to their new desks; anything mid-walk is re-pointed; agents that no longer fit are dropped
+ * into the overflow. A visit carries on if its station is still there, wherever it moved to.
  */
 export function relayout(state: OfficeState, layout: OfficeLayout): void {
 	state.layout = layout
@@ -628,7 +678,8 @@ export function relayout(state: OfficeState, layout: OfficeLayout): void {
 				}
 				break
 			case "trip":
-				returnHome(state, a)
+				// `stepActor` re-aims a visitor at its station's spot every step
+				if (!slotById(layout, a.tripStation)) returnHome(state, a)
 				break
 			default:
 				a.tx = home.x
@@ -657,11 +708,22 @@ function crossed(prev: number, next: number, period: number): boolean {
 	return Math.floor(prev / period) !== Math.floor(next / period)
 }
 
+/** Whether `a` stands at its spot at a tile (not the board or the door): the tile reacts. */
+function usingTile(layout: OfficeLayout, a: Actor): boolean {
+	return (
+		a.phase === "trip" &&
+		a.x === a.tx &&
+		a.y === a.ty &&
+		tileOf(layout, a.tripStation) !== undefined
+	)
+}
+
 /** True when something that animates on the office clock (not through movement) changed look. */
 function clockTicked(state: OfficeState, prev: number): boolean {
 	const next = state.time
 	const desk = state.layout.mode === "desk"
 	const board = state.layout.board !== null
+	const stationFrame = crossed(prev, next, STATION_ANIM_MS)
 	for (const a of state.actors) {
 		if (desk && (a.kind === "editing" || a.kind === "running")) {
 			if (crossed(prev, next, MONITOR_BLINK_MS)) return true
@@ -670,6 +732,7 @@ function clockTicked(state: OfficeState, prev: number): boolean {
 		if (bubble !== bubbleFor(a, prev)) return true
 		if (bubble === "thinking" && crossed(prev, next, THINK_DOT_MS)) return true
 		if (bubble === "waiting" && crossed(prev, next, WAITING_BLINK_MS)) return true
+		if (stationFrame && usingTile(state.layout, a)) return true
 	}
 	if (board && state.actors.length > 4 && crossed(prev, next, BOARD_PAGE_MS)) return true
 	return false
@@ -754,10 +817,10 @@ function poseOf(state: OfficeState, a: Actor): Pose {
 	if (a.phase === "entering" && state.time < a.tripUntil) return "idle"
 	if (a.x !== a.tx || a.y !== a.ty) return "walk"
 	if (a.phase === "trip") {
-		if (a.tripStation === "board") return "write"
-		if (a.tripStation === "coffee") return "sip"
-		if (a.tripStation === "megaphone") return "raise"
-		return "idle"
+		// at a tile the agent does what the tile is for; at the board it writes, at the door it waits
+		const tile = tileOf(state.layout, a.tripStation)
+		if (tile) return STATION_ART[tile.station.icon].pose
+		return a.tripStation === "board" ? "write" : "idle"
 	}
 	switch (a.kind) {
 		case "waiting":
@@ -794,6 +857,14 @@ function walk(a: Actor, budget: number, yFirst: boolean): void {
 	}
 }
 
+/** An actor at a tile turns to face it; one right in front of it keeps the way it was looking. */
+function faceTile(state: OfficeState, a: Actor): void {
+	const tile = tileOf(state.layout, a.tripStation)
+	if (!tile) return
+	const dx = tile.rect.x + tile.rect.w / 2 - (a.x + ACTOR_W / 2)
+	if (dx !== 0) a.facing = dx > 0 ? 1 : -1
+}
+
 /** Move one actor forward by `dt` ms; true when it has finished leaving and should be removed. */
 function stepActor(state: OfficeState, a: Actor, dt: number): boolean {
 	const time = state.time
@@ -820,7 +891,10 @@ function stepActor(state: OfficeState, a: Actor, dt: number): boolean {
 				break
 			case "trip":
 				if (a.visit === "sticky" && !isQuiet(a.kind)) a.seenBusy = true
-				if (arrived) stepVisit(state, a)
+				if (arrived) {
+					faceTile(state, a)
+					stepVisit(state, a)
+				}
 				break
 			case "home": {
 				const slot = wantedSlot(state, a)
@@ -892,7 +966,7 @@ export function sendEnvelope(state: OfficeState, from: string, to: string): void
 }
 
 /**
- * Send an actor to a station. A station that sends a prompt (tests, outbox, review, the board, a
+ * Send an actor to a station. A station that sends a prompt (tests, save, review, the board, a
  * custom prompt) keeps its agent there while it works on what was sent: it leaves once the agent
  * is quiet again (see `stickyDone`). Any other station is a 1.5 s visit. Either way, when the
  * visit ends the actor's activity may send it on to another station. `_now` is unused: visits run
@@ -942,11 +1016,24 @@ export function actorAt(state: OfficeState, px: number, py: number): Actor | und
 	return best
 }
 
-/** The station under the point; each station's rect is grown by 1 px so the gaps between tiles still hit. */
+/**
+ * The station under the point. Each station answers for its rect grown by 1 px, so the gaps
+ * between them still hit; a tile also answers for the 2 px row its label sits in, so pointing at
+ * the label means the tile (a cell's pointer reads its lower pixel row, which is the label's, and
+ * which in a column would otherwise belong to the tile below). Where margins meet, the station
+ * placed first (the upper one) wins.
+ */
 export function stationAt(state: OfficeState, px: number, py: number): StationSlot | undefined {
-	return state.layout.stations.find((s) => {
+	const { layout } = state
+	return layout.stations.find((s) => {
 		const r = s.rect
-		return px >= r.x - 1 && px < r.x + r.w + 1 && py >= r.y - 1 && py < r.y + r.h + 1
+		const labelled = r !== layout.board && r !== layout.door
+		return (
+			px >= r.x - 1 &&
+			px < r.x + r.w + 1 &&
+			py >= r.y - 1 &&
+			py < r.y + r.h + (labelled ? LABEL_ROW : 1)
+		)
 	})
 }
 

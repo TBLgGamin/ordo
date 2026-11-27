@@ -14,6 +14,7 @@ import {
 } from "@opentui/core"
 import { type AgentActivity, agentOf } from "../app/activity"
 import { Orchestrator } from "../app/orchestrator"
+import { errMessage } from "../core/errors"
 import { ordoDir } from "../core/session"
 import { animateOnce, attachAnimations, spin } from "./anim"
 import {
@@ -30,8 +31,13 @@ import type { LaunchIntent, PaneSeed } from "./launch"
 import type { LogEntry } from "./logstore"
 import type { OfficeEffect } from "./office/pointer"
 import type { ActorInput } from "./office/scene"
-import { loadStations } from "./office/stations"
-import { createOfficeView } from "./office/view"
+import {
+	enabledStations,
+	type LibraryEntry,
+	loadLibrary,
+	saveStationToggles,
+} from "./office/stations"
+import { createOfficeView, type PickerEvent } from "./office/view"
 import { ACCENT, BG, DANGER, FG, FG_DIM, FG_MUTED, mixHex, SURFACE_HI, WARN } from "./theme"
 import { createActivityLog } from "./views/activityLog"
 import { createHero, HERO_RECENT_LINES } from "./views/hero"
@@ -42,6 +48,8 @@ import { createStatusBar, type StatusCommand } from "./views/statusBar"
 const NARROW_COLS = 64
 /** Below this width the statusline switches to its short labels. */
 const COMPACT_BAR_COLS = 90
+/** The office's commands need more width than the activity view's: below this they use short labels too. */
+const OFFICE_COMPACT_BAR_COLS = 124
 /** Below this height the wordmark in the sidebar is hidden. */
 const LOGO_MIN_ROWS = 18
 /** Sidebar width by terminal width (wide / medium). */
@@ -64,6 +72,7 @@ const MODE_FLASH: Partial<Record<InputMode, string>> = {
 	confirmDelete: "d",
 	prompt: "p",
 	confirmKill: "x",
+	stations: "s",
 }
 
 /** Append an unexpected error to launcher.log; the TUI owns the screen, so nothing else would. */
@@ -203,7 +212,10 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	content.add(log.node)
 
 	// The office: a pixel-art room laid over the content area while it is shown.
-	const office = createOfficeView(renderer, { onEffect: handleOfficeEffect })
+	const office = createOfficeView(renderer, {
+		onEffect: handleOfficeEffect,
+		onPicker: handlePicker,
+	})
 	content.add(office.node)
 
 	// The input line — empty at rest (the actions live in the statusline), a busy
@@ -377,6 +389,15 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 			])
 			return
 		}
+		// a warning (say, the choice could not be saved) takes the line from the key hints for its few seconds
+		if (mode === "stations" && !notice) {
+			inputLine.content = new StyledText([
+				prompt("stations › "),
+				fg(FG)("↑/↓ choose · Space switches one on or off"),
+				hint("   (Esc closes)"),
+			])
+			return
+		}
 		if (busyCount > 0) {
 			inputLine.content = new StyledText([fg(FG_MUTED)(`${spinFrame} ${busyLabel}…`)])
 			return
@@ -416,6 +437,13 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	// The padding the activity view keeps around everything.
 	let activityPad = 1
 	let compactBar: boolean | undefined
+	/** The statusline takes short labels when the window is too narrow for the current view's commands. */
+	function fitBar(width: number): void {
+		const compact = width < (view === "office" ? OFFICE_COMPACT_BAR_COLS : COMPACT_BAR_COLS)
+		if (compact === compactBar) return
+		compactBar = compact
+		statusBar.setCompact(compact)
+	}
 	function applyLayout(width: number, height: number): void {
 		const narrow = width < NARROW_COLS
 		const tight = height < 14 || width < 40
@@ -454,11 +482,7 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 
 		tabs.visible = width >= TABS_MIN_COLS
 		statusBar.node.visible = height >= 12
-		const compact = width < COMPACT_BAR_COLS
-		if (compact !== compactBar) {
-			compactBar = compact
-			statusBar.setCompact(compact)
-		}
+		fitBar(width)
 	}
 
 	let resizeLogTimer: ReturnType<typeof setTimeout> | undefined
@@ -573,6 +597,10 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	// --- the office ------------------------------------------------------------------
 	/** Panes the office showed last time, so the ones whose agent quit can walk out. */
 	let officeShown = new Set<string>()
+	/** The station library as the office loaded it: what the picker lists and what the room shows. */
+	let library: LibraryEntry[] = []
+	/** The station the picker's cursor is on. */
+	let pickerCursor = 0
 
 	/** What the office shows: one character per pane with a coding agent running in it. */
 	function officeInputs(): ActorInput[] {
@@ -626,9 +654,10 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		transitioning = true
 		view = "office"
 		renderTabs()
-		const { stations, pairPrompt, warning } = loadStations(join(ordoDir(), "office.json"))
-		if (warning) appendLog(warning, "warn")
-		office.show(stations, pairPrompt)
+		const loaded = loadLibrary(join(ordoDir(), "office.json"))
+		library = loaded.entries
+		if (loaded.warning) appendLog(loaded.warning, "warn")
+		office.show(enabledStations(library), loaded.pairPrompt)
 		officeShown = new Set()
 		syncOffice()
 		office.setReveal(0)
@@ -651,6 +680,7 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 				onDone: () => {
 					transitioning = false
 					statusBar.setCommands(officeCommands)
+					fitBar(renderer.terminalWidth)
 					syncOffice()
 					// the session may have ended while the room was dissolving in
 					if (!orchestrator.hasSession) setView("activity")
@@ -660,6 +690,8 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 	}
 
 	function leaveOffice(): void {
+		// the picker belongs to the office: its keys must not outlive it
+		closePicker()
 		transitioning = true
 		view = "activity"
 		renderTabs()
@@ -698,6 +730,52 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		if (transitioning || next === view) return
 		if (next === "office") enterOffice()
 		else leaveOffice()
+	}
+
+	// --- the station picker ----------------------------------------------------------
+	function openPicker(): void {
+		pickerCursor = Math.min(pickerCursor, Math.max(0, library.length - 1))
+		office.showPicker(library, pickerCursor)
+		redrawInput()
+	}
+
+	/** Put the picker away: by its key (the reducer has left its mode already) or by a click beside it. */
+	function closePicker(): void {
+		if (mode === "stations") {
+			mode = "none"
+			buffer = ""
+		}
+		office.hidePicker()
+		redrawInput()
+	}
+
+	function movePicker(delta: number): void {
+		if (library.length === 0) return
+		pickerCursor = (pickerCursor + delta + library.length) % library.length
+		office.showPicker(library, pickerCursor)
+	}
+
+	/** Switch a station on or off: the room re-lays out at once and the choice goes to office.json. */
+	function toggleStation(index: number): void {
+		const entry = library[index]
+		if (!entry) return
+		const enabled = !entry.enabled
+		pickerCursor = index
+		library = library.map((e, i) => (i === index ? { ...e, enabled } : e))
+		office.setStations(enabledStations(library))
+		office.showPicker(library, pickerCursor)
+		appendUser(`station ${entry.station.label} ${enabled ? "on" : "off"}`)
+		try {
+			saveStationToggles(join(ordoDir(), "office.json"), { [entry.station.id]: enabled })
+		} catch (err) {
+			// the room keeps the change for this visit even when the file would not take it
+			appendLog(`could not save the station choice to office.json: ${errMessage(err)}`, "warn")
+		}
+	}
+
+	function handlePicker(event: PickerEvent): void {
+		if (event.type === "close") closePicker()
+		else toggleStation(event.index)
 	}
 
 	/** Stage a dismissal: hold the pane and switch to a y/n confirmation prompt. */
@@ -820,6 +898,13 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 		},
 		{ id: "x", key: "x", label: "dismiss", short: "end", onClick: () => press({ sequence: "x" }) },
 		{ id: "b", key: "b", label: "board", onClick: () => press({ sequence: "b" }) },
+		{
+			id: "s",
+			key: "s",
+			label: "stations",
+			short: "stn",
+			onClick: () => press({ sequence: "s" }),
+		},
 		{ id: "a", key: "a", label: "add pane", short: "add", onClick: () => press({ sequence: "a" }) },
 		{ id: "o", key: "o", label: "back", onClick: () => press({ sequence: "o" }) },
 		{ id: "q", key: "q", label: "quit", onClick: () => press({ sequence: "q" }) },
@@ -1021,6 +1106,18 @@ export async function runOrchestrator(renderer: CliRenderer, launch: LaunchInten
 			case "toggleBoard":
 				statusBar.flash("b")
 				office.toggleBoard()
+				break
+			case "openStations":
+				openPicker()
+				break
+			case "closeStations":
+				closePicker()
+				break
+			case "stationCursor":
+				movePicker(action.delta)
+				break
+			case "stationToggle":
+				toggleStation(pickerCursor)
 				break
 			case "status":
 				appendUser(action.message, "warn")

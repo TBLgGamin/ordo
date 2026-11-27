@@ -19,14 +19,26 @@ import {
 	bubbleRows,
 	characterPalette,
 	characterRows,
-	ICONS,
+	STATION_ART,
+	STATION_SIZE,
 } from "../src/cli/office/sprites"
 import { DEFAULT_STATIONS, ICON_NAMES } from "../src/cli/office/stations"
 import { createCanvas, type PixelCanvas } from "../src/cli/pixels"
 
 const NOW = 1_000_000
 const theme = defaultOfficeTheme()
-const POSES = ["idle", "type", "walk", "raise", "write", "sip", "dangle"] as const
+const POSES = [
+	"idle",
+	"type",
+	"walk",
+	"raise",
+	"write",
+	"sip",
+	"dangle",
+	"phone",
+	"read",
+	"sweep",
+] as const
 const KINDS = [
 	"thinking",
 	"editing",
@@ -106,15 +118,19 @@ describe("sprites", () => {
 		expect(bubbleRows("waiting", 1).join("")).not.toContain("a")
 	})
 
-	test("every station icon exists at 12 × 12", () => {
+	test("every station has 8 × 8 art at rest and two different frames while in use", () => {
 		const pal = artPalette(1, 2)
 		for (const name of ICON_NAMES) {
-			const rows = ICONS[name]
-			expect(rows).toHaveLength(12)
-			for (const row of rows) {
-				expect(row).toHaveLength(12)
-				for (const ch of row) expect(ch === "." || ch in pal).toBe(true)
+			const { idle, active } = STATION_ART[name]
+			for (const rows of [idle, ...active]) {
+				expect(rows).toHaveLength(STATION_SIZE)
+				for (const row of rows) {
+					expect(row).toHaveLength(STATION_SIZE)
+					for (const ch of row) expect(ch === "." || ch in pal).toBe(true)
+				}
 			}
+			// using a station visibly changes it
+			expect(active[0]).not.toEqual(idle)
 		}
 	})
 })
@@ -144,8 +160,8 @@ describe("drawOffice", () => {
 			const { x, y } = slot.rect
 			// the furniture covers part of its slot in more than one material
 			const furniture = new Set<number>()
-			for (let dy = 0; dy < 12; dy++)
-				for (let dx = 0; dx < 12; dx++) {
+			for (let dy = 0; dy < slot.rect.h; dy++)
+				for (let dx = 0; dx < slot.rect.w; dx++) {
 					const p = at(canvas, x + dx, y + dy) ?? 0
 					if (!room.has(p)) furniture.add(p)
 				}
@@ -248,6 +264,7 @@ describe("drawOffice", () => {
 				task: `task ${i}`,
 			})),
 		).state
+		busy.time = 0
 		const names = () =>
 			officeLabels(busy)
 				.filter((l) => l.y < WALL_H && l.text.startsWith("p"))
@@ -347,15 +364,15 @@ describe("officeLabels", () => {
 		const { state } = stage([{ id: "castor", activity: activity("thinking") }])
 		sendToStation(state, "castor", "tests", 0)
 		const labels = officeLabels(state)
-		expect(labels.find((l) => l.text === "run tests")).toMatchObject({
+		expect(labels.find((l) => l.text === "tests")).toMatchObject({
 			color: theme.fg,
 			bold: true,
 		})
-		expect(labels.find((l) => l.text === "3 run tests")).toMatchObject({
+		expect(labels.find((l) => /^\d tests$/.test(l.text))).toMatchObject({
 			bg: theme.accent,
 			color: theme.bg,
 		})
-		expect(labels.find((l) => l.text === "2 pause")?.bg).toBe(theme.surfaceHi)
+		expect(labels.find((l) => /^\d pause$/.test(l.text))?.bg).toBe(theme.surfaceHi)
 	})
 
 	test("long ids are cut to the cell", () => {
@@ -368,30 +385,34 @@ describe("officeLabels", () => {
 	test("every station gets a `key label` chip: tiles under their slot, x for the door", () => {
 		const { state } = stage([{ id: "a", activity: activity("thinking") }])
 		const labels = officeLabels(state)
-		const tile = (id: string) => state.layout.stations.find((s) => s.station.id === id)?.rect
-		expect(labels.find((l) => l.text === "3 run tests")).toMatchObject({
-			x: tile("tests")?.x,
-			y: (tile("tests")?.y ?? 0) + 12,
-			color: theme.fg,
-			bg: theme.surfaceHi,
-		})
-		expect(labels.find((l) => l.text === "4 ask")).toBeDefined()
-		expect(labels.find((l) => l.text === "x dismiss")?.x).toBe(tile("door")?.x)
+		for (const slot of state.layout.stations) {
+			const { rect, station } = slot
+			if (rect === state.layout.board || rect === state.layout.door) continue
+			const chip = labels.find((l) => l.text.endsWith(station.label) && l.y === rect.y + rect.h)
+			expect(chip).toMatchObject({ color: theme.fg, bg: theme.surfaceHi })
+			// a chip stays under its tile: left-aligned on the left, right-aligned on the right
+			if (rect.x > state.layout.w / 2) {
+				expect((chip?.x ?? 0) + (chip?.width ?? 0)).toBe(rect.x + rect.w)
+			} else expect(chip?.x).toBe(rect.x)
+			expect(chip?.width).toBeLessThanOrEqual(10)
+		}
+		expect(labels.find((l) => l.text === "x dismiss")?.x).toBe(state.layout.door?.x)
 		expect(labels.find((l) => l.text === "1 todos")).toBeDefined()
 		for (const l of labels) expect(l.y % 2).toBe(0)
 	})
 
 	test("panes without a desk are counted in the last desk", () => {
-		const layout = layoutOffice(64, 44, DEFAULT_STATIONS, 8)
+		const layout = layoutOffice(64, 44, DEFAULT_STATIONS, 10)
 		if (!layout) throw new Error("room too small")
 		const state = createOffice(layout)
+		const panes = layout.capacity + 3
 		syncActors(
 			state,
-			Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, activity: activity("thinking") })),
+			Array.from({ length: panes }, (_, i) => ({ id: `p${i}`, activity: activity("thinking") })),
 			NOW,
 		)
 		const last = layout.cells[layout.capacity - 1]
-		const more = officeLabels(state).find((l) => l.text === "+3")
+		const more = officeLabels(state).find((l) => l.text === "+4")
 		expect(more).toMatchObject({
 			x: last?.x,
 			y: (last?.y ?? 0) + (last?.h ?? 0) - 2,

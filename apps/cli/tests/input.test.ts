@@ -20,7 +20,14 @@ describe("handleKey — resting mode", () => {
 	})
 
 	test("ctrl+c requests shutdown from any mode", () => {
-		for (const mode of ["none", "rename", "confirmDelete", "prompt", "confirmKill"] as const) {
+		for (const mode of [
+			"none",
+			"rename",
+			"confirmDelete",
+			"prompt",
+			"confirmKill",
+			"stations",
+		] as const) {
 			expect(handleKey(base({ mode }), { ctrl: true, name: "c" }).action).toEqual({
 				type: "shutdown",
 			})
@@ -286,7 +293,7 @@ describe("handleKey — resting mode in the office", () => {
 			{ sequence: "v" },
 			{ sequence: "r" },
 			{ sequence: "d" },
-			{ sequence: "s" },
+			// `s` is not here: in the office it opens the station picker
 			{ sequence: "y" },
 			{ name: "up" },
 			{ name: "down" },
@@ -303,6 +310,99 @@ describe("handleKey — resting mode in the office", () => {
 		for (const sequence of ["x", "i", "p", "b", "1", "5"]) {
 			const r = handleKey(base({ hasSession: true, selectedPane: "castor" }), { sequence })
 			expect(r.action).toEqual({ type: "none" })
+		}
+	})
+})
+
+describe("handleKey — the station picker", () => {
+	const office = (over: Partial<InputState> = {}) =>
+		base({ view: "office", hasSession: true, selectedPane: "castor", ...over })
+	const picking = (over: Partial<InputState> = {}) => office({ mode: "stations", ...over })
+
+	test("s in the office opens the picker, with or without a selected agent", () => {
+		for (const selectedPane of ["castor", ""]) {
+			const r = handleKey(office({ selectedPane }), { sequence: "s" })
+			expect(r.action).toEqual({ type: "openStations" })
+			expect(r.state).toEqual(office({ selectedPane, mode: "stations" }))
+		}
+	})
+
+	test("s still opens the selected session in the activity view", () => {
+		const r = handleKey(base({ selectedSession: "optio" }), { sequence: "s" })
+		expect(r.action).toEqual({ type: "open", id: "optio" })
+		expect(r.state.mode).toBe("none")
+	})
+
+	test("up and down move the cursor and leave the picker open", () => {
+		for (const [name, delta] of [
+			["up", -1],
+			["down", 1],
+		] as const) {
+			const r = handleKey(picking(), { name })
+			expect(r.action).toEqual({ type: "stationCursor", delta })
+			expect(r.state).toEqual(picking())
+		}
+	})
+
+	test("space, enter and return switch the station under the cursor on or off", () => {
+		for (const key of [{ name: "space", sequence: " " }, { name: "return" }, { name: "enter" }]) {
+			const r = handleKey(picking(), key)
+			expect(r.action).toEqual({ type: "stationToggle" })
+			expect(r.state).toEqual(picking())
+		}
+	})
+
+	test("escape and s close the picker and return to rest", () => {
+		for (const key of [{ name: "escape" }, { sequence: "s" }]) {
+			const r = handleKey(picking({ buffer: "stale" }), key)
+			expect(r.action).toEqual({ type: "closeStations" })
+			expect(r.state).toEqual(office())
+		}
+	})
+
+	test("every other key is ignored: no command letter, digit or arrow acts while picking", () => {
+		for (const key of [
+			{ sequence: "q" },
+			{ sequence: "a" },
+			{ sequence: "b" },
+			{ sequence: "o" },
+			{ sequence: "x" },
+			{ sequence: "i" },
+			{ sequence: "p" },
+			{ sequence: "y" },
+			{ sequence: "n" },
+			{ sequence: "1" },
+			{ sequence: "9" },
+			{ name: "left" },
+			{ name: "right" },
+			{ name: "tab" },
+			{ name: "tab", shift: true },
+			{ name: "pageup" },
+			{ name: "backspace" },
+		]) {
+			const r = handleKey(picking(), key)
+			expect(r.action).toEqual({ type: "none" })
+			expect(r.state).toEqual(picking())
+		}
+	})
+
+	test("a paste does nothing while picking", () => {
+		const r = handlePaste(picking(), "q\ns")
+		expect(r.action).toEqual({ type: "none" })
+		expect(r.state).toEqual(picking())
+	})
+
+	test("the other modes are not affected by s: it is text while typing, nothing while confirming", () => {
+		for (const mode of ["rename", "prompt"] as const) {
+			const r = handleKey(office({ mode, buffer: "ab" }), { sequence: "s" })
+			expect(r.action).toEqual({ type: "redraw" })
+			expect(r.state.mode).toBe(mode)
+			expect(r.state.buffer).toBe("abs")
+		}
+		for (const mode of ["confirmDelete", "confirmKill"] as const) {
+			const r = handleKey(office({ mode }), { sequence: "s" })
+			expect(r.action).toEqual({ type: "none" })
+			expect(r.state.mode).toBe(mode)
 		}
 	})
 })
