@@ -21,7 +21,7 @@
 		"setup:hooks": "bun scripts/setup-hooks.ts"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.5.1"
+		"@biomejs/biome": "^2.6.9"
 	},
 	"trustedDependencies": [
 		"node-llama-cpp"
