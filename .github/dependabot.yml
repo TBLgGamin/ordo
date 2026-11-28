@@ -15,17 +15,17 @@ updates:
       actions:
         patterns: ["*"]
 
-  # Add the package manager of the project the same way, for example:
-  #
-  # - package-ecosystem: npm        # also bun; or cargo, pip, uv, nuget
-  #   directory: /
-  #   schedule:
-  #     interval: weekly
-  #     day: monday
-  #   commit-message:
-  #     prefix: chore
-  #     include: scope
-  #   groups:
-  #     dependencies:
-  #       update-types: [minor, patch]
-  #       patterns: ["*"]
+  # Bun workspace (root bun.lock covers apps/cli and apps/web). Minor and patch
+  # updates are grouped; majors arrive as their own pull requests.
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      dependencies:
+        update-types: [minor, patch]
+        patterns: ["*"]
