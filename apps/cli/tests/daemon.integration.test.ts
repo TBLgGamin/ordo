@@ -574,9 +574,7 @@ describe.skipIf(!RUN_DAEMON_IT)("daemon", () => {
 		expect(await waitLive(a)).toBe(true)
 		const line = "ping -n 20 127.0.0.1"
 		a.type(`${line}\r`)
-		const running = await waitFor(
-			async () => (await dc.getState("si")).panes[0]?.running === line,
-		)
+		const running = await waitFor(async () => (await dc.getState("si")).panes[0]?.running === line)
 		expect(running).toBe(true)
 		await dc.interrupt("si", "runner")
 		const idle = await waitFor(
@@ -652,9 +650,9 @@ describe.skipIf(!RUN_DAEMON_IT)("daemon", () => {
 		expect(await failure(dc.setAgentSession("ag", "claude1", "not-an-agent", id))).toBe(
 			"unknown agent",
 		)
-		expect(
-			await failure(dc.setAgentSession("ag", "claude1", "claude", "bad id; rm -rf .")),
-		).toBe("invalid session id")
+		expect(await failure(dc.setAgentSession("ag", "claude1", "claude", "bad id; rm -rf ."))).toBe(
+			"invalid session id",
+		)
 		expect(await failure(dc.setAgentSession("ag", "ghost", "claude", id))).toBe("no such pane")
 		await dc.killPane("ag", "claude1")
 	}, 15000)

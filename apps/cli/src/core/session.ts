@@ -19,9 +19,9 @@ import {
 import { join } from "node:path"
 import type { Direction, Rect } from "../platform/types"
 import { isDirection } from "../platform/types"
-import type { AgentSession } from "./relaunch"
 import { pickUniqueName } from "./names"
 import { ordoBaseDir } from "./paths"
+import type { AgentSession } from "./relaunch"
 
 export interface SatelliteState {
 	id: string

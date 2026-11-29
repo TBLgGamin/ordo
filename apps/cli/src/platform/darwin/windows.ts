@@ -66,7 +66,9 @@ end tell`,
 
 	function getWindowRect(handle: WindowHandle): Rect | null {
 		if (typeof handle !== "number") return null
-		const raw = runOsa(`tell application "${app}" to get bounds of (first window whose id is ${handle})`)
+		const raw = runOsa(
+			`tell application "${app}" to get bounds of (first window whose id is ${handle})`,
+		)
 		if (raw === null) return null
 		const n = parseNums(raw)
 		if (n.length < 4) return null

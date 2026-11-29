@@ -46,10 +46,7 @@ function runningInside(env: Record<string, string | undefined>): string | null {
 	return null
 }
 
-function resolve(
-	id: string,
-	which: (exe: string) => string | null,
-): TerminalChoice | null {
+function resolve(id: string, which: (exe: string) => string | null): TerminalChoice | null {
 	if (APP_TERMINALS.has(id)) return { id, exe: "" }
 	const exeName = KNOWN_EXE[id]
 	if (!exeName) return null
@@ -63,7 +60,8 @@ export function detectTerminal(platform: NodeJS.Platform, deps: DetectDeps): Ter
 	const override = env.ORDO_TERMINAL
 	if (override && override.trim() !== "") {
 		if (APP_TERMINALS.has(override)) return { id: override, exe: "" }
-		if (KNOWN_EXE[override]) return { id: override, exe: which(KNOWN_EXE[override]) ?? KNOWN_EXE[override] }
+		if (KNOWN_EXE[override])
+			return { id: override, exe: which(KNOWN_EXE[override]) ?? KNOWN_EXE[override] }
 		return { id: "generic", exe: which(override) ?? override }
 	}
 

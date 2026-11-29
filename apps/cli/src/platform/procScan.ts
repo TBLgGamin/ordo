@@ -30,7 +30,10 @@ function snapshotLinux(): ProcInfo[] {
 			if (open < 0 || close < 0) continue
 			const pid = Number(stat.slice(0, open).trim())
 			const comm = stat.slice(open + 1, close)
-			const rest = stat.slice(close + 2).trim().split(/\s+/)
+			const rest = stat
+				.slice(close + 2)
+				.trim()
+				.split(/\s+/)
 			const ppid = Number(rest[1])
 			if (!Number.isFinite(pid) || !Number.isFinite(ppid)) continue
 			out.push({ pid, ppid, name: normalizeName(comm) })

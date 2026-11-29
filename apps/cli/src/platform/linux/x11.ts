@@ -168,7 +168,7 @@ class X11 {
 
 	getCardinals(window: bigint, property: bigint): number[] {
 		const prop = this.getProperty(window, property)
-		if (!prop || prop.format !== 32) {
+		if (prop?.format !== 32) {
 			if (prop) this.lib.symbols.XFree(prop.ptr)
 			return []
 		}
@@ -184,7 +184,7 @@ class X11 {
 
 	getString(window: bigint, property: bigint): string {
 		const prop = this.getProperty(window, property)
-		if (!prop || prop.format !== 8) {
+		if (prop?.format !== 8) {
 			if (prop) this.lib.symbols.XFree(prop.ptr)
 			return ""
 		}

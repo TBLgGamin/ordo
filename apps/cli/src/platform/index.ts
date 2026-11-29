@@ -81,9 +81,7 @@ export function moveWindow(handle: WindowHandle, x: number, y: number): boolean 
 	return backends().wm.moveWindow(handle, x, y)
 }
 
-export function moveWindows(
-	items: Array<{ handle: WindowHandle; x: number; y: number }>,
-): boolean {
+export function moveWindows(items: Array<{ handle: WindowHandle; x: number; y: number }>): boolean {
 	return backends().wm.moveWindows(items)
 }
 
