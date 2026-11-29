@@ -672,7 +672,8 @@ describe("station presence", () => {
 			NOW,
 		)
 		const a = actor(state, "a")
-		run(state, 6000)
+		// walk in, set up the desk, then walk over
+		run(state, 8000)
 		expect(a.phase).toBe("trip")
 		expect(a.tripStation).toBe("tests")
 		expect([a.x, a.y]).toEqual([tile(layout, "tests").x - 8, tile(layout, "tests").y - 2])

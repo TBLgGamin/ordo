@@ -284,8 +284,7 @@ function brackets(c: PixelCanvas, x: number, y: number, color: number): void {
 	}
 }
 
-function monitorColor(owner: Actor | undefined, time: number): number {
-	if (!owner) return SCREEN_OFF
+function monitorColor(owner: Actor, time: number): number {
 	switch (owner.kind) {
 		case "shell":
 		case "idle":
@@ -304,29 +303,39 @@ function monitorColor(owner: Actor | undefined, time: number): number {
 
 /**
  * Desk, keyboard, monitor and the helpers at a seated agent's desk. The agent sits at the left
- * (`homeOf`), the monitor stands to its right so its face and the screen are both in view.
+ * (`homeOf`), the monitor stands to its right so its face and the screen are both in view. While
+ * the owner is still setting it up (`owner.desk` < 1) it goes together in stages: the frame
+ * unfolds from the floor up, then the top goes on, then the monitor and keyboard.
  */
-function drawDesk(c: PixelCanvas, cell: Rect, owner: Actor | undefined, time: number): void {
+function drawDesk(c: PixelCanvas, cell: Rect, owner: Actor, time: number): void {
 	const { x, y } = cell
-	// monitor: bezel, screen, stand on the desk top
-	fillRect(c, x + 9, y + 2, 6, 5, BEZEL)
-	fillRect(c, x + 10, y + 3, 4, 3, monitorColor(owner, time))
+	const built = owner.desk
+	if (built < 0.5) {
+		// the frame unfolds upward from the floor line, a row at a time
+		const rows = Math.max(1, Math.ceil((built / 0.5) * 4))
+		fillRect(c, x + 1, y + 12 - rows, 14, rows, DESK_FRONT)
+		fillRect(c, x + 1, y + 11, 14, 1, DESK_SHADE)
+		return
+	}
 	// desk: lit front edge, top, front panel with a drawer line, dark foot
 	fillRect(c, x + 1, y + 7, 14, 1, DESK_EDGE)
 	fillRect(c, x + 1, y + 8, 14, 1, DESK_TOP)
 	fillRect(c, x + 1, y + 9, 14, 3, DESK_FRONT)
 	fillRect(c, x + 1, y + 11, 14, 1, DESK_SHADE)
 	fillRect(c, x + 3, y + 10, 3, 1, DESK_SHADE)
+	if (built < 0.75) return
+	// monitor: bezel, stand, keyboard; the screen stays dark until the desk is done
+	fillRect(c, x + 9, y + 2, 6, 5, BEZEL)
+	fillRect(c, x + 10, y + 3, 4, 3, built < 1 ? SCREEN_OFF : monitorColor(owner, time))
 	fillRect(c, x + 11, y + 6, 2, 1, BEZEL)
 	fillRect(c, x + 2, y + 7, 5, 1, KEYBOARD)
-	if (owner) {
-		const helpers = Math.min(2, owner.helpers)
-		if (helpers >= 1) {
-			blit(c, HELPER_ROWS, x + 11, y + 7, characterPalette(`${owner.id}:1`, owner.color))
-		}
-		if (helpers >= 2) {
-			blit(c, HELPER_ROWS, x + 7, y + 7, characterPalette(`${owner.id}:2`, owner.color))
-		}
+	if (built < 1) return
+	const helpers = Math.min(2, owner.helpers)
+	if (helpers >= 1) {
+		blit(c, HELPER_ROWS, x + 11, y + 7, characterPalette(`${owner.id}:1`, owner.color))
+	}
+	if (helpers >= 2) {
+		blit(c, HELPER_ROWS, x + 7, y + 7, characterPalette(`${owner.id}:2`, owner.color))
 	}
 }
 
@@ -357,10 +366,12 @@ function drawFloorPlan(state: OfficeState, c: PixelCanvas, theme: OfficeTheme): 
 	const { layout } = state
 	const items: { key: number; paint: () => void }[] = []
 	if (layout.mode === "desk") {
-		layout.cells.forEach((cell, i) => {
-			const owner = state.actors.find((a) => a.cell === i && a.phase !== "leaving")
+		// a cell has a desk only once an agent has arrived and set it up; an empty floor stays empty
+		for (const owner of state.actors) {
+			const cell = layout.cells[owner.cell]
+			if (!cell || owner.phase === "leaving" || owner.desk <= 0) continue
 			items.push({ key: cell.y + 2, paint: () => drawDesk(c, cell, owner, state.time) })
-		})
+		}
 	}
 	for (const a of state.actors) {
 		if (a.phase === "dragged") continue

@@ -228,6 +228,32 @@ describe("drawOffice", () => {
 		expect(at(canvas, (cb?.x ?? 0) + 12, (cb?.y ?? 0) + 9)).not.toBe(0x00ff00)
 	})
 
+	test("empty cells have no desk; an arriving agent builds its own before sitting down", () => {
+		const layout = layoutOffice(88, 44, DEFAULT_STATIONS, 1)
+		if (!layout) throw new Error("room too small")
+		const state = createOffice(layout)
+		syncActors(state, [{ id: "a", activity: activity("thinking") }], NOW)
+		const deskTop = (cell: number) => {
+			const canvas = createCanvas(88, 44, 0xff00ff)
+			drawOffice(state, canvas, theme)
+			const r = layout.cells[cell]
+			return at(canvas, (r?.x ?? 0) + 14, (r?.y ?? 0) + 8)
+		}
+		const floor = deskTop(0)
+		expect(layout.capacity).toBeGreaterThan(1)
+		// walking in: its cell and every other is bare floor
+		expect(deskTop(1)).toBe(floor)
+		const a = state.actors[0]
+		for (let i = 0; i < 2000 && a?.phase !== "building"; i++) stepOffice(state, 16)
+		expect(a?.phase).toBe("building")
+		expect(a?.pose).toBe("sweep")
+		expect(deskTop(0)).toBe(floor)
+		for (let i = 0; i < 2000 && a?.phase !== "home"; i++) stepOffice(state, 16)
+		expect(a?.phase).toBe("home")
+		expect(deskTop(0)).not.toBe(floor)
+		expect(deskTop(1)).toBe(floor)
+	})
+
 	test("the board lists each agent's current task in chalk, with its todo progress", () => {
 		const todos = [
 			{ id: "1", text: "write the parser", state: "done" as const },

@@ -55,7 +55,8 @@ export type Pose =
 	| "read"
 	/** pushing a broom (or a tool) side to side */
 	| "sweep"
-export type Phase = "entering" | "home" | "trip" | "returning" | "leaving" | "dragged"
+/** `building`: just arrived at its cell, setting up the desk (`Actor.desk` climbs to 1). */
+export type Phase = "entering" | "building" | "home" | "trip" | "returning" | "leaving" | "dragged"
 /**
  * Why an actor is at a station. `activity`: what it is doing belongs there (it leaves when that
  * changes); `timed`: a short visit; `sticky`: a prompt was delivered there and the agent stays
@@ -79,6 +80,8 @@ export interface Actor {
 	task: string
 	/** The desk cell this actor sits in. */
 	cell: number
+	/** How far its desk is set up, 0..1: there is no desk until its agent arrives and builds it. */
+	desk: number
 	x: number
 	y: number
 	/** Where the actor is walking to. */
@@ -174,6 +177,8 @@ const ENVELOPE_MS = 700
 const MAX_ENVELOPES = 16
 /** Agents appear one after another when several arrive at once. */
 const ENTER_STAGGER_MS = 350
+/** How long an agent takes to set up its desk on arrival. */
+export const DESK_BUILD_MS = 1600
 
 const MIN_W = 44
 const MIN_H = 26
@@ -531,12 +536,18 @@ function assignCells(state: OfficeState, limit: number): void {
 
 /** Point a walking-home actor at its (possibly new) desk; a seated one gets up and walks over. */
 function retargetHome(state: OfficeState, a: Actor): void {
-	if (a.phase !== "home" && a.phase !== "entering" && a.phase !== "returning") return
+	if (
+		a.phase !== "home" &&
+		a.phase !== "building" &&
+		a.phase !== "entering" &&
+		a.phase !== "returning"
+	)
+		return
 	const home = homeOf(state.layout, a.cell)
 	if (a.tx === home.x && a.ty === home.y) return
 	a.tx = home.x
 	a.ty = home.y
-	if (a.phase === "home") a.phase = "returning"
+	if (a.phase === "home" || a.phase === "building") a.phase = "returning"
 }
 
 /** Kinds in which an agent is not working on anything. */
@@ -594,6 +605,7 @@ export function syncActors(state: OfficeState, inputs: readonly ActorInput[], no
 				status: "",
 				task: "",
 				cell: -1,
+				desk: 0,
 				x: 0,
 				y: 0,
 				tx: 0,
@@ -666,6 +678,7 @@ export function relayout(state: OfficeState, layout: OfficeLayout): void {
 		const home = homeOf(layout, a.cell)
 		switch (a.phase) {
 			case "home":
+			case "building":
 				a.x = home.x
 				a.y = home.y
 				a.tx = home.x
@@ -728,6 +741,7 @@ function clockTicked(state: OfficeState, prev: number): boolean {
 		if (desk && (a.kind === "editing" || a.kind === "running")) {
 			if (crossed(prev, next, MONITOR_BLINK_MS)) return true
 		}
+		if (a.phase === "building") return true
 		const bubble = bubbleFor(a, next)
 		if (bubble !== bubbleFor(a, prev)) return true
 		if (bubble === "thinking" && crossed(prev, next, THINK_DOT_MS)) return true
@@ -816,6 +830,8 @@ function poseOf(state: OfficeState, a: Actor): Pose {
 	if (a.phase === "dragged") return "dangle"
 	if (a.phase === "entering" && state.time < a.tripUntil) return "idle"
 	if (a.x !== a.tx || a.y !== a.ty) return "walk"
+	// setting up the desk: working a tool side to side
+	if (a.phase === "building") return "sweep"
 	if (a.phase === "trip") {
 		// at a tile the agent does what the tile is for; at the board it writes, at the door it waits
 		const tile = tileOf(state.layout, a.tripStation)
@@ -884,7 +900,18 @@ function stepActor(state: OfficeState, a: Actor, dt: number): boolean {
 		switch (a.phase) {
 			case "entering":
 			case "returning":
-				if (arrived && !waiting) a.phase = "home"
+				if (arrived && !waiting) {
+					// no desk yet: set one up first (compact cells have no desk to build)
+					if (a.desk < 1 && state.layout.mode === "desk") a.phase = "building"
+					else {
+						a.desk = 1
+						a.phase = "home"
+					}
+				}
+				break
+			case "building":
+				a.desk = Math.min(1, a.desk + dt / DESK_BUILD_MS)
+				if (a.desk >= 1) a.phase = "home"
 				break
 			case "leaving":
 				if (arrived) return true
