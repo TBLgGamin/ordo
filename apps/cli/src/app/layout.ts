@@ -2,14 +2,17 @@
  * Geometry manager for the "fixed center, tiled satellites" layout.
  *
  * The center is the app's own Windows Terminal window, captured at startup and
- * resized/centered once, then never touched again. Satellites are separate WT
- * windows placed in four zones around it.
+ * sized/centered once; after that it is the user's to drag, resize and snap.
+ * Satellites are separate WT windows placed in four zones around it. Apart from
+ * folding into an OS-snapped region, the only thing done to the center from then
+ * on is holding it back from squeezing a populated zone below the smallest
+ * window the terminal accepts (see `fitCenter`).
  *
  * The dominant constraint is that Windows Terminal won't make a window narrower
- * than ~476px. So tiles are divided along HEIGHT (which has no minimum), never
- * width — the side columns run the FULL screen height and stack vertically, so
- * adding a tile shrinks heights (still ≥¾ center up to ~3) while every tile
- * stays full-column-wide and never overlaps.
+ * than ~476px (or shorter than ~101px). So tiles are divided along HEIGHT, whose
+ * minimum is far lower, never width — the side columns run the FULL screen
+ * height and stack vertically, so adding a tile shrinks heights (still ≥¾
+ * center up to ~3) while every tile stays full-column-wide and never overlaps.
  *
  *   ┌──────┬───────┬──────┐   left/right: full-height columns, vertical stack
  *   │      │  up   │      │   up/down:    center-width strips, vertical stack
@@ -26,6 +29,7 @@ import {
 	CENTER_IDLE_POLL_MS,
 	CENTER_SETTLE_MS,
 	CENTER_W_FRAC,
+	MIN_WIN_H,
 	MIN_WIN_W,
 	SELECT_BORDER_COLOR,
 	SNAP_FOLLOW,
@@ -49,7 +53,7 @@ import {
 	wmCaps,
 } from "../platform"
 import { ZoneAnimator } from "./animator"
-import { clampToWork, MIN_SLOT_H, slotRects, zoneRect } from "./geometry"
+import { clampToWork, fitCenter, MIN_SLOT_H, slotRects, type ZoneLoad, zoneRect } from "./geometry"
 import {
 	classifySnap,
 	type FoldPlan,
@@ -79,6 +83,13 @@ interface Satellite {
 
 /** Stop re-trying to group a window after this many consecutive failures. */
 const MAX_GROUP_ATTEMPTS = 5
+
+/**
+ * Slack (px) before a fitted center is actually moved. A window reads back a
+ * pixel or so off what was set (DPI virtualization rounds every coordinate), and
+ * re-fitting that jitter would nudge it forever.
+ */
+const FIT_TOL_PX = 3
 
 function sameRect(a: Rect, b: Rect | undefined): boolean {
 	return !!b && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h
@@ -175,9 +186,10 @@ export class LayoutManager {
 		if (!this.centerHwnd) return this.center
 		this.work = getWorkArea(this.centerHwnd) ?? this.work
 		const a = this.work
-		// Clamp the center width so each side column stays ≥ the WT minimum,
-		// otherwise side tiles couldn't shrink to fit and would overlap.
-		const maxW = a.w - 2 * MIN_WIN_W
+		// Clamp the center width so each side column can hold a minimum-width
+		// window plus its gaps, otherwise side tiles couldn't shrink to fit and
+		// would overlap.
+		const maxW = a.w - 2 * (MIN_WIN_W + 2 * this.gap)
 		const w = Math.min(
 			a.w,
 			Math.round(Math.min(Math.max(a.w * wFrac, MIN_WIN_W), Math.max(MIN_WIN_W, maxW))),
@@ -273,6 +285,7 @@ export class LayoutManager {
 		this.center = { ...c }
 		this.expectedCenter = { ...c }
 		this.dirty = true
+		this.fitCenterWindow()
 		this.retileAll(false)
 	}
 
@@ -283,6 +296,7 @@ export class LayoutManager {
 		this.bounds = this.work
 		this.expectedCenter = { ...this.center }
 		this.dirty = true
+		this.fitCenterWindow()
 		this.retileAll(false)
 	}
 
@@ -322,6 +336,58 @@ export class LayoutManager {
 		s.suppressGeometryUntil = performance.now() + Math.max(50, duration + CENTER_SETTLE_MS)
 	}
 
+	/** How many auto-tiled satellites each (fold-remapped) zone has to hold. */
+	private zoneLoad(): ZoneLoad {
+		return {
+			left: this.inZone("left").length,
+			right: this.inZone("right").length,
+			up: this.inZone("up").length,
+			down: this.inZone("down").length,
+		}
+	}
+
+	/**
+	 * The center rect the zones are cut around: the real one, pulled in wherever it
+	 * would leave a populated zone smaller than the terminal can make a window.
+	 * Tiling around this (not the raw rect) is what keeps a satellite from being
+	 * asked for a size the terminal refuses, which would leave it at its old size
+	 * spilling over the center or off the screen while the user is still dragging.
+	 */
+	private tilingCenter(): Rect {
+		if (this.foldPlan?.mode === "overlap") return this.center
+		return fitCenter(this.center, this.bounds, this.zoneLoad(), {
+			minW: MIN_WIN_W,
+			minH: MIN_WIN_H,
+			gap: this.gap,
+		})
+	}
+
+	/**
+	 * Move the real center window onto `tilingCenter()` when it intrudes on a
+	 * populated zone. A maximized center is the user's explicit choice and stays;
+	 * its satellites then stack over it from their own slots. Returns whether the
+	 * window moved, i.e. whether every zone needs re-tiling around it.
+	 */
+	private fitCenterWindow(): boolean {
+		const handle = this.centerHwnd
+		if (!handle || classifySnap(this.center, this.work, SNAP_TOL_PX)?.kind === "full") return false
+		const fitted = this.tilingCenter()
+		if (sameRectTol(fitted, this.center, FIT_TOL_PX)) return false
+		setWindowRect(handle, fitted)
+		// Adopt what the window really took, so the watcher doesn't mistake the
+		// rounded read-back for a fresh user resize.
+		this.center = getWindowRect(handle) ?? fitted
+		this.expectedCenter = { ...this.center }
+		this.dirty = true
+		return true
+	}
+
+	/** The user finished resizing the center: hold it to what the zones allow, then re-tile. */
+	private settleResize(): void {
+		this.fitCenterWindow()
+		this.retileAll(false)
+	}
+
 	/** Re-tile every satellite in `dir`'s zone to fill it evenly. */
 	private retile(
 		dir: Direction,
@@ -329,7 +395,8 @@ export class LayoutManager {
 		zone: Satellite[] = this.inZone(dir),
 		live = false,
 	): void {
-		const rects = slotRects(dir, zone.length, this.center, this.bounds, this.gap, this.work)
+		const center = this.tilingCenter()
+		const rects = slotRects(dir, zone.length, center, this.bounds, this.gap, this.work)
 		const targets = zone
 			.map((s, i) => ({ handle: s.handle, to: rects[i] }))
 			.filter((t) => t.to) as Array<{
@@ -348,6 +415,7 @@ export class LayoutManager {
 
 	/** Force every populated zone to re-tile cleanly against the current center. */
 	relayout(): void {
+		this.fitCenterWindow()
 		this.retileAll(true)
 	}
 
@@ -407,7 +475,10 @@ export class LayoutManager {
 		this.sats.set(id, sat)
 		this.groupWithCenter(sat)
 		this.dirty = true
-		this.retileZoneFor(dir, instant)
+		// A pane opened into a zone the center has crowded out makes room for itself.
+		// That moves the center, so every zone re-tiles around it.
+		if (!instant && this.fitCenterWindow()) this.retileAll(false)
+		else this.retileZoneFor(dir, instant)
 		this.updateFocusHighlight() // a just-spawned pane is usually focused
 	}
 
@@ -529,7 +600,9 @@ export class LayoutManager {
 	/**
 	 * Watch the center window. A drag only updates its persisted position; satellite
 	 * windows remain exactly where they are, including across monitors. A resize
-	 * still updates automatic zones while anchored panes remain untouched.
+	 * still updates automatic zones while anchored panes remain untouched: the
+	 * zones follow the center live, and once it settles the center is pulled back
+	 * from any populated zone it squeezed below the terminal's minimum window size.
 	 */
 	watch(intervalMs = CENTER_IDLE_POLL_MS): void {
 		if (!this.centerHwnd) return
@@ -654,7 +727,7 @@ export class LayoutManager {
 			// Detect OS-native snapping / un-snapping of the command center and fold
 			// the session accordingly. If that changed the layout, it already re-tiled.
 			if (this.onCenterSettled(cur)) return
-			if (wasResizing) this.retileAll(false)
+			if (wasResizing) this.settleResize()
 		}
 	}
 
@@ -680,7 +753,7 @@ export class LayoutManager {
 		}
 		if (rectMostlyInside(cur, this.bounds)) {
 			// User is just resizing/moving the center within the folded region.
-			this.retileAll(false)
+			this.settleResize()
 			return true
 		}
 		this.exitFold() // dragged out of the snapped region

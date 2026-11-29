@@ -132,11 +132,21 @@ export const CENTER_H_FRAC = numEnv("ORDO_CENTER_H", 0.5, 0.1, 0.95)
 export const TILE_GAP = numEnv("ORDO_GAP", 2, 0, 64)
 
 /**
- * Windows Terminal refuses to make a window narrower than ~476px. We keep every
- * tile at least this wide so they never overlap; the center width is clamped so
- * the side columns stay ≥ this. Override with ORDO_MIN_W.
+ * Windows Terminal refuses to make a window narrower than ~476px (measured 478px)
+ * and silently grows a too-narrow request back to that width, keeping its left
+ * edge. Every populated side column therefore has to be at least this wide, or
+ * its tile would spill over the center or off the screen: the layout holds the
+ * center back (at startup, on every resize and when a pane is added) so the
+ * side columns stay ≥ this. Override with ORDO_MIN_W.
  */
 export const MIN_WIN_W = numEnv("ORDO_MIN_W", process.platform === "win32" ? 480 : 200, 100, 2000)
+
+/**
+ * The same limit for height: Windows Terminal won't go below ~101px tall, so a
+ * populated top/bottom strip must leave room for this much per tile, else its
+ * tiles would spill over the center. Override with ORDO_MIN_H.
+ */
+export const MIN_WIN_H = numEnv("ORDO_MIN_H", process.platform === "win32" ? 104 : 60, 40, 2000)
 
 // macOS positions windows by shelling out to osascript (~100ms/call), which is far
 // too slow for 60Hz tweening or a 120ms follow poll, so its defaults are calmer:
