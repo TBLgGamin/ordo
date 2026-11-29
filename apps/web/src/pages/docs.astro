@@ -34,6 +34,16 @@ const nav = [
 		],
 	},
 	{
+		title: "Command center",
+		items: [
+			{ href: "#keys", label: "launcher keys" },
+			{ href: "#office", label: "office" },
+			{ href: "#stations", label: "station library" },
+			{ href: "#office-json", label: "office.json" },
+			{ href: "#configuration", label: "configuration" },
+		],
+	},
+	{
 		title: "Other",
 		items: [
 			{ href: "#cmd-completion", label: "completion" },
@@ -267,6 +277,86 @@ const agentNames = [
 	"amp",
 	"droid",
 ]
+
+const launcherKeys = [
+	{ key: "n", text: "Start a new session." },
+	{ key: "a", text: "Add a pane to the open session." },
+	{ key: "↑ / ↓", text: "Select a saved session." },
+	{ key: "↵", text: "Open the selected session." },
+	{ key: "c", text: "Close the open session." },
+	{ key: "r", text: "Rename the open session." },
+	{ key: "d", text: "Delete the selected session." },
+	{ key: "o", text: "Switch between the activity log and the office." },
+	{ key: "v", text: "Verbose log: every event, timestamped." },
+	{ key: "q", text: "Quit the command center." },
+]
+
+const officeKeys = [
+	{ key: "← / →", text: "Select a character." },
+	{ key: "↵", text: "Bring its terminal window to the front." },
+	{ key: "1-9", text: "Send it to that station." },
+	{ key: "p", text: "Type a prompt for it." },
+	{ key: "i", text: "Interrupt it with Ctrl+C." },
+	{ key: "x", text: "Dismiss it: asks before ending the pane's shell." },
+	{ key: "b", text: "Show every agent's todo list." },
+	{ key: "s", text: "Open the station picker." },
+	{ key: "a", text: "Add a pane." },
+	{ key: "o / Esc", text: "Back to the activity log." },
+]
+
+const drops = [
+	{ target: "Outside the room, or the door (dismiss)", text: "Asks before ending the pane's shell for good." },
+	{ target: "The mug (pause)", text: "Interrupts the agent with Ctrl+C." },
+	{ target: "The red phone (ask)", text: "Lets you type a prompt for the agent." },
+	{ target: "Any other station (tests, save, lint, ...)", text: "Sends that station's prompt to the agent's CLI." },
+	{ target: "Another character's desk", text: "Tells the agent to sync with that neighbour over ordo's tools." },
+]
+
+const stations = [
+	{ id: "todos", text: "write or update its task list and report it with ordo's set_status", on: true },
+	{ id: "tests", text: "run the project's tests and fix failures until they pass", on: true },
+	{ id: "save", text: "commit its finished work (no push)", on: true },
+	{ id: "review", text: "review its own uncommitted changes", on: true },
+	{ id: "lint", text: "run the linter and formatter and fix everything they report", on: true },
+	{ id: "docs", text: "update the documentation for its changes", on: true },
+	{ id: "plan", text: "write a short step-by-step plan, then carry on", on: true },
+	{ id: "summary", text: "summarize what is done, what is in progress and what is left", on: true },
+	{ id: "fix", text: "find and fix the root cause of the failure it last hit", on: false },
+	{ id: "refactor", text: "simplify what it just wrote without changing behaviour", on: false },
+	{ id: "explain", text: "explain what it changed and why", on: false },
+	{ id: "open PR", text: "push a branch and open a pull request", on: false },
+	{ id: "deps", text: "check for outdated or vulnerable dependencies and update them safely", on: false },
+]
+
+const officeJson = `{
+  "stations": [
+    { "id": "tests", "prompt": "Run bun run ci and fix every failure." },
+    { "id": "refactor", "enabled": true },
+    { "id": "changelog", "label": "log", "icon": "note", "prompt": "Update the changelog for your changes." },
+    { "id": "review", "enabled": false }
+  ]
+}`
+
+const config = [
+	{ name: "ORDO_SESSION", value: "detected", text: "Session used by CLI commands; set automatically inside panes." },
+	{ name: "ORDO_SHELL", value: "pwsh on Windows, $SHELL elsewhere", text: "Shell launched in panes." },
+	{ name: "ORDO_TERMINAL", value: "auto-detected", text: "Force a specific terminal emulator." },
+	{ name: "ORDO_RESTORE_PROGRAMS", value: "built-in list", text: "Programs whose exact command line is re-run on cold restore." },
+	{ name: "ORDO_SCROLLBACK", value: "2000", text: "Lines of history the daemon keeps per pane, for reattach and restore." },
+	{ name: "ORDO_CENTER_W, ORDO_CENTER_H", value: "0.48, 0.5", text: "Command center size as a fraction of the monitor." },
+	{ name: "ORDO_GAP", value: "2", text: "Pixel gap between tiled windows." },
+	{ name: "ORDO_COLOR", value: "tab", text: "Pane colouring: tab, bg, both or off." },
+	{ name: "ORDO_MIN_W, ORDO_MIN_H", value: "390, 101 on Windows", text: "Narrowest and shortest tile a pane gets; the command center stops growing before a pane would go below it. On Windows, widths under Windows Terminal's own minimum (478) are forced." },
+	{ name: "ORDO_SNAP_FOLLOW", value: "on", text: "Set to 0 to stop the session folding into the region when you snap the command center with the OS." },
+	{ name: "ORDO_SELECT_COLOR", value: "#d6c9f9", text: "Border and title bar colour of the focused pane." },
+	{ name: "ORDO_TITLE", value: "on", text: "Set to 0 to disable local title generation." },
+	{ name: "ORDO_TITLE_MODEL", value: "Supra-Title 350M (GGUF)", text: "Local or Hugging Face GGUF model for titles." },
+	{ name: "ORDO_MODELS_DIR", value: "<data>/models", text: "Where local models are cached." },
+	{ name: "ORDO_DATA_DIR", value: "per OS", text: "Sessions, daemon state, office.json and models root: %APPDATA%\\ordo on Windows, ~/Library/Application Support/ordo on macOS, $XDG_DATA_HOME/ordo or ~/.local/share/ordo on Linux." },
+]
+
+const th = "border-b px-3 py-2 text-left font-semibold"
+const td = "border-b px-3 py-2 align-top text-muted-foreground"
 ---
 
 <Layout
@@ -368,6 +458,132 @@ const agentNames = [
 					</h2>
 					<div class="mt-10">
 						{otherCommands.map((item) => <CommandDoc item={item} />)}
+					</div>
+				</section>
+
+				<section id="keys" class="scroll-mt-24 border-t py-12">
+					<h2 class="text-4xl font-bold tracking-tight">
+						The command center
+					</h2>
+					<p class="mt-5 max-w-3xl text-base leading-relaxed text-muted-foreground">
+						Typing <code class="font-mono text-foreground">ordo</code> opens the command center: the
+						pixel ordo mark, your saved sessions with their panes and what each agent is doing,
+						and the activity log. The header names the open session and switches between the
+						activity and office views. Keys are listed along the bottom.
+					</p>
+					<div class="mt-8 max-w-3xl overflow-x-auto">
+						<table class="w-full text-sm">
+							<thead><tr><th class={th}>Key</th><th class={th}>What it does</th></tr></thead>
+							<tbody>
+								{launcherKeys.map((k) => (
+									<tr><td class={`${td} font-mono text-foreground whitespace-nowrap`}>{k.key}</td><td class={td}>{k.text}</td></tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<section id="office" class="scroll-mt-24 py-12">
+					<h2 class="text-4xl font-bold tracking-tight">
+						The office
+					</h2>
+					<p class="mt-5 max-w-3xl text-base leading-relaxed text-muted-foreground">
+						Press <code class="font-mono text-foreground">o</code> in an open session and the command
+						center turns into a pixel-art office. Every pane with a coding agent in it gets a
+						character: it walks in through the door, sets up its own desk and gets to work. The
+						label under each desk names the agent and what it is doing, and an agent that waits
+						for your answer reads <span class="text-foreground">needs you</span> and raises a bubble.
+						Agents also move around by themselves: to the todo board while they plan, to the red
+						phone while they wait for you, to tests, save or review while they run tests, commit or
+						review, and to the mug after 45 s of idling. Plain shells don't show up; a character
+						walks out of the door when its agent quits.
+					</p>
+					<p class="mt-5 max-w-3xl text-base leading-relaxed text-muted-foreground">
+						Drag a character onto a station and it walks over and uses it while the tile reacts.
+						A double click on a character brings its terminal window to the front, and a click on
+						the wall's todo board lists every agent's tasks.
+					</p>
+					<div class="mt-8 max-w-3xl overflow-x-auto">
+						<table class="w-full text-sm">
+							<thead><tr><th class={th}>Drop it on</th><th class={th}>What happens</th></tr></thead>
+							<tbody>
+								{drops.map((d) => (
+									<tr><td class={`${td} text-foreground`}>{d.target}</td><td class={td}>{d.text}</td></tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+					<div class="mt-8 max-w-3xl overflow-x-auto">
+						<table class="w-full text-sm">
+							<thead><tr><th class={th}>Key</th><th class={th}>In the office</th></tr></thead>
+							<tbody>
+								{officeKeys.map((k) => (
+									<tr><td class={`${td} font-mono text-foreground whitespace-nowrap`}>{k.key}</td><td class={td}>{k.text}</td></tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<section id="stations" class="scroll-mt-24 py-12">
+					<h2 class="text-4xl font-bold tracking-tight">
+						Station library
+					</h2>
+					<p class="mt-5 max-w-3xl text-base leading-relaxed text-muted-foreground">
+						ordo ships sixteen stations: the door, the mug and the phone, and thirteen that send a
+						prompt. Press <code class="font-mono text-foreground">s</code> in the office to open the
+						station picker: <code class="font-mono text-foreground">↑</code>/<code class="font-mono text-foreground">↓</code>
+						move, <code class="font-mono text-foreground">Space</code> or <code class="font-mono text-foreground">↵</code>
+						switch a station on or off, <code class="font-mono text-foreground">Esc</code> closes it. The
+						room lays itself out again at once and the choice is saved to office.json. The window
+						decides how many stations fit, and the first nine tiles (the board first) get the keys
+						1-9.
+					</p>
+					<div class="mt-8 max-w-3xl overflow-x-auto">
+						<table class="w-full text-sm">
+							<thead><tr><th class={th}>Station</th><th class={th}>Asks the agent to</th><th class={th}>On</th></tr></thead>
+							<tbody>
+								{stations.map((s) => (
+									<tr><td class={`${td} font-mono text-foreground whitespace-nowrap`}>{s.id}</td><td class={td}>{s.text}</td><td class={td}>{s.on ? "yes" : "no"}</td></tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<section id="office-json" class="scroll-mt-24 py-12">
+					<h2 class="text-4xl font-bold tracking-tight">
+						office.json
+					</h2>
+					<p class="mt-5 max-w-3xl text-base leading-relaxed text-muted-foreground">
+						Stations and their prompts live in office.json in ordo's data directory. The picker
+						writes its choices there and keeps everything else as it was; you can edit it by hand
+						too. An entry changes a library station by id, or, with a prompt, adds a station of
+						your own. Entries may set label (up to 12 characters), icon, prompt and enabled;
+						<code class="font-mono text-foreground">{"{name}"}</code> and
+						<code class="font-mono text-foreground">{"{other}"}</code> in a prompt stand for the dropped
+						agent and the desk's owner. A broken file is reported in the log and the defaults are
+						used.
+					</p>
+					<pre class="mt-8 max-w-3xl overflow-x-auto rounded-lg border bg-muted p-4 font-mono text-sm dark:bg-card"><code>{officeJson}</code></pre>
+				</section>
+
+				<section id="configuration" class="scroll-mt-24 py-12">
+					<h2 class="text-4xl font-bold tracking-tight">
+						Configuration
+					</h2>
+					<p class="mt-5 max-w-3xl text-base leading-relaxed text-muted-foreground">
+						ordo is configured through environment variables.
+					</p>
+					<div class="mt-8 overflow-x-auto">
+						<table class="w-full text-sm">
+							<thead><tr><th class={th}>Variable</th><th class={th}>Default</th><th class={th}>Purpose</th></tr></thead>
+							<tbody>
+								{config.map((c) => (
+									<tr><td class={`${td} font-mono text-foreground`}>{c.name}</td><td class={`${td} font-mono`}>{c.value}</td><td class={td}>{c.text}</td></tr>
+								))}
+							</tbody>
+						</table>
 					</div>
 				</section>
 

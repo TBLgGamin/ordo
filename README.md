@@ -25,7 +25,7 @@
 
 ---
 
-ordo is a tiling terminal multiplexer for Windows, macOS and Linux. Instead of hiding shells in tabs and splits, it opens each one as a real terminal window and tiles them around a command center, for example *four agent panes called scout, forge, sentry and relay arranged around the session launcher*. When a pane runs an AI agent CLI, ordo wires it in over MCP so the agents can find each other, send messages, read output and spawn more panes.
+ordo is a tiling terminal multiplexer for Windows, macOS and Linux. Instead of hiding shells in tabs and splits, it opens each one as a real terminal window and tiles them around a command center, for example *four agent panes called scout, forge, sentry and relay arranged around the session launcher*. When a pane runs an AI agent CLI, ordo wires it in over MCP so the agents can find each other, send messages, read output and spawn more panes. Press `o` and the command center turns into a pixel-art office where every agent works at its own desk: you see who is thinking, editing, running tests or waiting for you, and you hand out work by dragging a character onto a station.
 
 Shells live in a background daemon, not in the windows. Close a window and its shell keeps running; reboot and the session comes back with its scrollback, working directories and foreground programs. Everything runs locally: session titles come from a small on-device model and nothing leaves your machine.
 
@@ -45,7 +45,8 @@ Shells live in a background daemon, not in the windows. Close a window and its s
 ## Features
 
 - **Real tiled windows.** Panes are terminal windows of your own terminal emulator, tiled in columns and strips around the command center. Nothing overlaps.
-- **The formation follows you.** Drag or resize the command center, even onto another monitor, and every pane re-tiles around it.
+- **The formation follows you.** Drag or resize the command center, even onto another monitor, and every pane re-tiles around it. The command center stops growing before a pane would get too narrow to use.
+- **The office.** A live pixel-art view of the session: each coding agent walks in, sets up its desk and works there, heads to the board when it plans and to the tests rack when it runs tests, and calls you over when it needs an answer. Drop a character on a station to send it a prompt, interrupt it or end it.
 - **Persistent sessions.** Closing a window detaches it; the shell keeps running in the daemon until you reattach.
 - **Warm and cold restore.** Reopen a live session with each pane's exact screen, or rebuild one after a reboot from saved terminal state: the same history, directory and command line, with Claude Code and other agents resuming their own conversation.
 - **Agent orchestration.** Claude Code, Codex, Gemini CLI, Copilot, Cursor, Goose, Amp, Kilo Code, Qwen Code, OpenCode and Droid get ordo's MCP tools automatically, with no setup.
@@ -91,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/TBLgGamin/ordo/main/scripts/uninsta
 
 ### Launcher
 
-The command center shows saved sessions, their panes and daemon activity. Keys are listed along the bottom: `n` new, `a` add pane, `↑`/`↓` select a session, `↵` open it, `c` close, `r` rename, `d` delete, `o` office, `v` verbose, `q` quit.
+The command center shows the pixel `ordo` mark, your saved sessions with their panes and what each agent is doing, and the activity log: panes spawned and tiled, sessions restored, and the messages agents send each other. The header names the open session and switches between the `activity` and `office` views. Keys are listed along the bottom: `n` new, `a` add pane, `↑`/`↓` select a session, `↵` open it, `c` close, `r` rename, `d` delete, `o` office, `v` verbose, `q` quit.
 
 <p align="center">
   <img src="apps/web/public/product/launcher-cli.png" alt="ordo's command center with the sessions list and activity log" width="100%">
@@ -99,7 +100,11 @@ The command center shows saved sessions, their panes and daemon activity. Keys a
 
 ### Office
 
-Press `o` in an open session and the command center turns into a pixel-art office: every pane is a character at its own desk, doing what its agent is doing (thinking, editing a file, running a command, reading, searching, working the todo board or waiting for your answer). `o` or `Esc` goes back to the activity log.
+Press `o` in an open session and the command center turns into a pixel-art office. Every pane with a coding agent in it gets a character: it walks in through the door, sets up its own desk (there are no empty desks on the floor) and gets to work. The label under each desk names the agent and what it is doing (`thinking`, `editing`, `running`, `reading`, `searching`, `planning`, ...), and an agent that waits for your answer reads `needs you` and raises a bubble. Agents also move around by themselves: to the todo board while they plan, to the red phone (`ask`) while they wait for you, to `tests`, `save` or `review` while they run tests, commit or review, and to the mug (`pause`) after 45 s of idling. `o` or `Esc` goes back to the activity log.
+
+<p align="center">
+  <img src="apps/web/public/product/office.png" alt="ordo's office view: agents at their desks, one writing on the board, one at the tests rack and one calling for an answer" width="100%">
+</p>
 
 Stations are small tiles along the walls, each with a label and, for the first nine, a number key. Drag a character onto one and it walks over and uses it (sips from the mug, lifts the phone, reads the book, sweeps with the broom) while the tile reacts. What the station does with its pane:
 
@@ -111,7 +116,7 @@ Stations are small tiles along the walls, each with a label and, for the first n
 | Any other station (`tests`, `save`, `lint`, ...) | Sends that station's prompt to the agent's CLI |
 | Another character's desk | Tells the agent to sync with that neighbour over ordo's tools |
 
-Plain shells are not agents, so they only take the door, the mug and the phone. A double click on a character brings its terminal window to the front, and a click on the wall's todo board lists every agent's tasks.
+Plain shells don't show up in the office; a character appears once a coding agent runs in its pane and walks out of the door when the agent quits. A double click on a character brings its terminal window to the front, and a click on the wall's todo board lists every agent's tasks.
 
 The keyboard does the same: `←`/`→` select a character, `↵` focuses its window, `1`-`9` send it to a station, `p` prompts it, `i` interrupts it, `x` dismisses it, `b` shows the todo board, `s` opens the station picker, `a` adds a pane.
 
@@ -136,6 +141,10 @@ ordo ships sixteen stations: the door, the mug and the phone from the table abov
 | `deps` | check for outdated or vulnerable dependencies and update them safely | no |
 
 Press `s` in the office to open the **station picker**. Every station, the door, the board, the mug and the phone included, is listed with `[x]` or `[ ]`, its label, its icon and the first line of its prompt. `↑`/`↓` move, `Space` or `↵` switch the one under the cursor on or off, a click on a row does the same, and `Esc` or `s` closes it. The room lays itself out again at once, and the choice is saved to `office.json`. The window decides how many stations fit; the picker marks one that is on but has no room, and the first nine tiles in the room (the board first) get the keys `1`-`9`.
+
+<p align="center">
+  <img src="apps/web/public/product/office-stations.png" alt="The station picker open over ordo's office, listing every station with its on/off box, icon and prompt" width="100%">
+</p>
 
 #### office.json
 
@@ -218,6 +227,9 @@ ordo is configured through environment variables.
 | `ORDO_CENTER_W`, `ORDO_CENTER_H` | `0.48`, `0.5` | Command center size as a fraction of the monitor |
 | `ORDO_GAP` | `2` | Pixel gap between tiled windows |
 | `ORDO_COLOR` | `tab` | Pane colouring: `tab`, `bg`, `both` or `off` |
+| `ORDO_MIN_W`, `ORDO_MIN_H` | `390`, `101` on Windows | Narrowest and shortest tile a pane gets; the command center stops growing before a pane would go below it. On Windows, widths under Windows Terminal's own minimum (478) are forced |
+| `ORDO_SNAP_FOLLOW` | on | Set to `0` to stop the session folding into the region when you snap the command center with the OS |
+| `ORDO_SELECT_COLOR` | `#d6c9f9` | Border and title bar colour of the focused pane |
 | `ORDO_TITLE` | on | Set to `0` to disable local title generation |
 | `ORDO_TITLE_MODEL` | Supra-Title 350M (GGUF) | Local or Hugging Face GGUF model for titles |
 | `ORDO_MODELS_DIR` | `<data>/models` | Where local models are cached |
@@ -251,9 +263,10 @@ flowchart LR
 - **Restore.** A warm restore reattaches windows to still-running shells. A cold restore starts a fresh shell in the saved directory, shows the saved history above a `restored` line, and re-runs the exact command line the pane was running if its program is on the restore whitelist. Shell integration (PowerShell, bash, zsh, fish) reports each command line; agents resume their conversation (`claude --resume <id>` through a `SessionStart` hook, `--continue` or the agent's equivalent otherwise). If the daemon dies, the command center starts a new one and restores the session the same way.
 - **Agents.** At every command center start, ordo registers `ordo mcp` in the config of each agent CLI it finds (`~/.claude.json`, `~/.codex/config.toml` and others). Tools are scoped to the caller's own session.
 - **Names and titles.** Sessions and panes get Roman ranks such as `centurion-optio` as stable ids. A 350M-parameter GGUF model, run in-process through node-llama-cpp, writes the human title from recent pane output.
+- **Office.** Once a second the command center works out what each agent is doing from the pane's foreground program, the agent's own session transcript where its hook reported one, and the last screen of the pane (a question waiting for you, a todo list, a spinner). The office is drawn inside the terminal with half-block characters, two pixels per cell stacked vertically, with names, verbs and station labels as real text on top.
 
 <p align="center">
-  <img src="apps/web/public/product/session-restore.png" alt="ordo's command center with a saved session and its panes ready to reopen" width="100%">
+  <img src="apps/web/public/product/session-restore.png" alt="ordo's command center right after restoring a session: each pane reopened in its window and the agents reporting in" width="100%">
 </p>
 
 ## Development

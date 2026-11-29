@@ -1,0 +1,70 @@
+---
+import SectionHeading from "@/components/SectionHeading.astro"
+import MediaPanel from "@/components/MediaPanel.astro"
+
+const points = [
+	{
+		step: "01",
+		title: "Every agent at its own desk",
+		description: "An agent walks in through the door, sets up its desk and gets to work. The label under the desk names it and says what it is doing: thinking, editing, running, reading, or needs you.",
+	},
+	{
+		step: "02",
+		title: "Work you can see",
+		description: "Agents walk to the board while they plan, to the tests rack while tests run, to the phone when they need your answer, and to the mug after a while of idling.",
+	},
+	{
+		step: "03",
+		title: "Hand out work by hand",
+		description: "Drag a character onto a station and it gets that station's prompt: run the tests, commit, review, write docs. Drop it on another desk and the two agents sync up.",
+	},
+]
+---
+
+<section id="office" class="scroll-mt-16 overflow-x-clip py-20 sm:py-28">
+	<div class="mx-auto grid w-full max-w-[1680px] grid-cols-[minmax(0,1fr)] items-center gap-10 px-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14 lg:px-12">
+		<div data-reveal>
+			<SectionHeading title="Press o." accent="Walk into the office.">
+				<p>
+					The command center turns into a pixel-art office, drawn right in your terminal. Each
+					pane with a coding agent in it becomes a character, so you see at a glance who is
+					busy, who is stuck and who is waiting for you.
+				</p>
+			</SectionHeading>
+			<dl class="mt-10 flex flex-col gap-8">
+				{points.map((point) => (
+					<div class="flex gap-5">
+						<span class="w-8 shrink-0 text-xl leading-6 font-bold tabular-nums text-ring">{point.step}</span>
+						<div>
+							<dt class="font-semibold">{point.title}</dt>
+							<dd class="mt-1 max-w-md text-sm leading-relaxed text-muted-foreground">{point.description}</dd>
+						</div>
+					</div>
+				))}
+			</dl>
+		</div>
+		<MediaPanel
+			data-reveal
+			src="/product/office.png"
+			alt="ordo's office view: agents at their desks, one writing on the board, one at the tests rack and one calling for an answer."
+		/>
+	</div>
+
+	<div class="mx-auto mt-20 grid w-full max-w-[1680px] grid-cols-[minmax(0,1fr)] items-center gap-10 px-6 sm:mt-28 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14 lg:px-12">
+		<div data-reveal>
+			<SectionHeading title="Sixteen stations," accent="pick the ones you use.">
+				<p>
+					Press <code class="font-mono text-foreground">s</code> to open the station picker and
+					switch stations on or off: tests, save, review, lint, docs, plan, fix, refactor, open
+					PR and more. The room lays itself out again at once. Write your own stations with
+					their own prompts in <code class="font-mono text-foreground">office.json</code>.
+				</p>
+			</SectionHeading>
+		</div>
+		<MediaPanel
+			data-reveal
+			src="/product/office-stations.png"
+			alt="The station picker open over ordo's office, listing every station with its on/off box, icon and prompt."
+		/>
+	</div>
+</section>
