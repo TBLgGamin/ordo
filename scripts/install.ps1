@@ -1,8 +1,7 @@
 [CmdletBinding()]
 param(
 	[string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\ordo'),
-	[switch]$SkipModel,
-	[switch]$Update
+	[switch]$SkipModel
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,7 +90,8 @@ function Update-Repo($dir) {
 function Resolve-RepoRoot {
 	if (Test-OrdoRepo $InstallDir) {
 		Write-Step "Using existing ordo install at $InstallDir"
-		if ($Update) { Update-Repo $InstallDir }
+		# Re-running the installer is how ordo updates: always bring the checkout to the latest main.
+		Update-Repo $InstallDir
 		$script:RepoRoot = $InstallDir
 		return
 	}
@@ -120,7 +120,7 @@ function Resolve-CliDir {
 		$script:CliDir = $script:RepoRoot
 		return
 	}
-	Stop-Fatal "Could not locate the ordo CLI package (expected $CliRel). Re-run with -Update or reinstall ordo."
+	Stop-Fatal "Could not locate the ordo CLI package (expected $CliRel). Remove $($script:RepoRoot) and run the installer again."
 }
 
 function Get-BunVersion {

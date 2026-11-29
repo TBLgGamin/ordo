@@ -6,12 +6,10 @@ MIN_BUN="1.3.14"
 CLI_REL="apps/cli"
 INSTALL_DIR="${ORDO_INSTALL_DIR:-$HOME/.ordo}"
 SKIP_MODEL=0
-UPDATE=0
 
 for arg in "$@"; do
 	case "$arg" in
 		--skip-model) SKIP_MODEL=1 ;;
-		--update) UPDATE=1 ;;
 		--install-dir=*) INSTALL_DIR="${arg#*=}" ;;
 	esac
 done
@@ -66,15 +64,15 @@ ensure_bun() {
 resolve_repo() {
 	if [ -f "$INSTALL_DIR/$CLI_REL/package.json" ]; then
 		step "Using existing ordo install at $INSTALL_DIR"
-		if [ "$UPDATE" = "1" ]; then
-			# The default branch was renamed from master to main: move old clones over.
-			if [ "$(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null)" = "master" ]; then
-				git -C "$INSTALL_DIR" fetch --prune origin >/dev/null 2>&1 &&
-					git -C "$INSTALL_DIR" branch -m master main >/dev/null 2>&1 &&
-					git -C "$INSTALL_DIR" branch -u origin/main main >/dev/null 2>&1
-			fi
-			git -C "$INSTALL_DIR" pull --ff-only >/dev/null 2>&1 || info "git pull failed; continuing."
+		# Re-running the installer is how ordo updates: always bring the checkout to the latest main.
+		# The default branch was renamed from master to main: move old clones over.
+		if [ "$(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null)" = "master" ]; then
+			git -C "$INSTALL_DIR" fetch --prune origin >/dev/null 2>&1 &&
+				git -C "$INSTALL_DIR" branch -m master main >/dev/null 2>&1 &&
+				git -C "$INSTALL_DIR" branch -u origin/main main >/dev/null 2>&1
 		fi
+		step "Updating ordo"
+		git -C "$INSTALL_DIR" pull --ff-only >/dev/null 2>&1 || info "git pull failed; continuing with the existing checkout."
 		return
 	fi
 	have git || fatal "git is required to clone ordo."
