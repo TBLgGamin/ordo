@@ -139,7 +139,14 @@ export interface FoldPlan {
 export interface FoldOpts {
 	centerWFrac: number
 	centerHFrac: number
+	/** Narrowest tile a satellite column gets. */
 	minWinW: number
+	/**
+	 * Narrowest the center itself may be planned: the terminal's own minimum, which
+	 * `minWinW` (forced narrower tiles) must not drag the center under. Defaults to
+	 * `minWinW`.
+	 */
+	minCenterW?: number
 	gap: number
 	minSlotH: number
 }
@@ -164,9 +171,10 @@ function hugsRightEdge(kind: SnapKind): boolean {
 export function planFold(region: SnapRegion, opts: FoldOpts): FoldPlan {
 	const { bounds, kind } = region
 	const { centerWFrac, centerHFrac, minWinW, gap, minSlotH } = opts
+	const minCenterW = opts.minCenterW ?? minWinW
 
 	const centerW = Math.round(
-		clampNum(bounds.w * centerWFrac, Math.min(minWinW, bounds.w), bounds.w),
+		clampNum(bounds.w * centerWFrac, Math.min(minCenterW, bounds.w), bounds.w),
 	)
 	const centerH = Math.round(
 		clampNum(bounds.h * centerHFrac, Math.min(minSlotH, bounds.h), bounds.h),

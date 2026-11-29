@@ -123,8 +123,9 @@ function numEnv(name: string, def: number, min = -Infinity, max = Infinity): num
  * ORDO_CENTER_W / ORDO_CENTER_H (0..1).
  */
 // The command window is now a roomy sessions browser — wide and tall. Width is
-// capped in layout.centerWindow so each side column stays ≥ the WT minimum width
-// (~480px); on a typical 1080p screen 0.48 leaves the side columns ~500px each.
+// capped in layout.centerWindow so each side column stays ≥ MIN_WIN_W (the
+// terminal's own minimum by default); on a typical 1080p screen 0.48 leaves the
+// side columns ~500px each.
 export const CENTER_W_FRAC = numEnv("ORDO_CENTER_W", 0.48, 0.1, 0.9)
 export const CENTER_H_FRAC = numEnv("ORDO_CENTER_H", 0.5, 0.1, 0.95)
 
@@ -132,21 +133,47 @@ export const CENTER_H_FRAC = numEnv("ORDO_CENTER_H", 0.5, 0.1, 0.95)
 export const TILE_GAP = numEnv("ORDO_GAP", 2, 0, 64)
 
 /**
- * Windows Terminal refuses to make a window narrower than ~476px (measured 478px)
- * and silently grows a too-narrow request back to that width, keeping its left
- * edge. Every populated side column therefore has to be at least this wide, or
- * its tile would spill over the center or off the screen: the layout holds the
- * center back (at startup, on every resize and when a pane is added) so the
- * side columns stay ≥ this. Override with ORDO_MIN_W.
+ * The smallest window the terminal accepts, in the units ordo sees (ordo is
+ * DPI-unaware on Windows, so these are physical px divided by the display scale).
+ *
+ * Measured on Windows Terminal 1.25 at 125% scale: 598x126 physical px, i.e.
+ * 478x101 here; the visible frame is 16 physical px narrower (8px invisible
+ * resize border on each side). The limit is hard-coded in WT, not derived from
+ * the tabs: `IslandWindow::minimumWidth` is a fixed 460 DIP of client area, snapped
+ * to the cell grid, plus the frame; the tab count, titles, tab colour and focus
+ * mode all leave it unchanged. A manual edge drag (WM_SIZING) and SetWindowPos
+ * (WM_GETMINMAXINFO) clamp to the same numbers, and a too-small request is grown
+ * back keeping the window's top-left corner.
  */
-export const MIN_WIN_W = numEnv("ORDO_MIN_W", process.platform === "win32" ? 480 : 200, 100, 2000)
+export const TERMINAL_MIN_W = process.platform === "win32" ? 478 : 200
+export const TERMINAL_MIN_H = process.platform === "win32" ? 101 : 60
 
 /**
- * The same limit for height: Windows Terminal won't go below ~101px tall, so a
- * populated top/bottom strip must leave room for this much per tile, else its
- * tiles would spill over the center. Override with ORDO_MIN_H.
+ * The narrowest tile ordo gives a satellite (override with ORDO_MIN_W); the layout
+ * holds the center back (at startup, on every resize and when a pane is added) so
+ * populated side columns stay ≥ this.
+ *
+ * On Windows the default sits BELOW the terminal's own minimum, trading a little
+ * pane width for center width: ordo forces the size (SWP_NOSENDCHANGING skips
+ * WT's clamp). WT keeps working, and the tab row keeps its coloured tab and title
+ * down to ~382 (here; 478 physical px at 125%), collapsing into scroll arrows only
+ * below ~366. 390 stays clear of that with ~36 text columns. Set ORDO_MIN_W=478 to
+ * keep panes at the terminal's own minimum (~45 columns).
  */
-export const MIN_WIN_H = numEnv("ORDO_MIN_H", process.platform === "win32" ? 104 : 60, 40, 2000)
+export const MIN_WIN_W = numEnv(
+	"ORDO_MIN_W",
+	process.platform === "win32" ? 390 : TERMINAL_MIN_W,
+	100,
+	2000,
+)
+
+/**
+ * The same limit for height (override with ORDO_MIN_H): a populated top/bottom
+ * strip must leave room for this much per tile, else its tiles would spill over
+ * the center. Heights are never forced below the terminal's minimum (WT clamps
+ * them), so lowering this only lets strips overlap the center.
+ */
+export const MIN_WIN_H = numEnv("ORDO_MIN_H", TERMINAL_MIN_H, 40, 2000)
 
 // macOS positions windows by shelling out to osascript (~100ms/call), which is far
 // too slow for 60Hz tweening or a 120ms follow poll, so its defaults are calmer:

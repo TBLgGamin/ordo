@@ -246,6 +246,25 @@ describe("fitCenter", () => {
 		expect(fitCenter(narrow, screen, { ...none, left: 1, right: 1 }, o)).toEqual(narrow)
 	})
 
+	test("tiles forced below the terminal's minimum never drag the center under it", () => {
+		// ORDO_MIN_W=390 against a 478px terminal: a column may shrink to 390 plus its
+		// gaps, but the center is a normal terminal window and keeps its own minimum.
+		const narrow: FitOpts = { minW: 390, minH: 104, centerMinW: 478, gap: 2 }
+		const dragged: Rect = { x: 1500, y: 300, w: 500, h: 400 }
+		const fitted = fitCenter(dragged, screen, { ...none, right: 1 }, narrow)
+		expect(fitted.x + fitted.w).toBe(screen.w - 394)
+		expect(fitted.w).toBe(478)
+		expect(slotRects("right", 1, fitted, screen, narrow.gap)[0]?.w).toBe(390)
+		// A populated strip needs a center of max(478, 390 + 2 * 2) = 478.
+		const stripped = fitCenter(
+			{ x: 800, y: 300, w: 450, h: 400 },
+			screen,
+			{ ...none, up: 1 },
+			narrow,
+		)
+		expect(stripped.w).toBe(478)
+	})
+
 	test("leaves the center alone when no arrangement can honor every zone", () => {
 		// 480 + 2 * 484 = 1448 > 1366: there is no room for both columns at all.
 		const laptop: Rect = { x: 0, y: 0, w: 1366, h: 700 }

@@ -34,6 +34,8 @@ import {
 	SELECT_BORDER_COLOR,
 	SNAP_FOLLOW,
 	SNAP_TOL_PX,
+	TERMINAL_MIN_H,
+	TERMINAL_MIN_W,
 } from "../core/config"
 import {
 	type Direction,
@@ -79,6 +81,8 @@ interface Satellite {
 	groupFailures?: number
 	/** Last valid on-screen rect read for this window; survives it being minimised or closed. */
 	lastRect?: Rect
+	/** The window was minimised (or gone) the last time it was looked at. */
+	away?: boolean
 }
 
 /** Stop re-trying to group a window after this many consecutive failures. */
@@ -188,11 +192,11 @@ export class LayoutManager {
 		const a = this.work
 		// Clamp the center width so each side column can hold a minimum-width
 		// window plus its gaps, otherwise side tiles couldn't shrink to fit and
-		// would overlap.
+		// would overlap. The center itself never goes below the terminal's minimum.
 		const maxW = a.w - 2 * (MIN_WIN_W + 2 * this.gap)
 		const w = Math.min(
 			a.w,
-			Math.round(Math.min(Math.max(a.w * wFrac, MIN_WIN_W), Math.max(MIN_WIN_W, maxW))),
+			Math.round(Math.min(Math.max(a.w * wFrac, TERMINAL_MIN_W), Math.max(TERMINAL_MIN_W, maxW))),
 		)
 		const h = Math.min(a.h, Math.round(a.h * hFrac))
 		const rect: Rect = {
@@ -262,6 +266,7 @@ export class LayoutManager {
 			centerWFrac: CENTER_W_FRAC,
 			centerHFrac: CENTER_H_FRAC,
 			minWinW: MIN_WIN_W,
+			minCenterW: TERMINAL_MIN_W,
 			gap: this.gap,
 			minSlotH: MIN_SLOT_H,
 		})
@@ -358,6 +363,8 @@ export class LayoutManager {
 		return fitCenter(this.center, this.bounds, this.zoneLoad(), {
 			minW: MIN_WIN_W,
 			minH: MIN_WIN_H,
+			centerMinW: TERMINAL_MIN_W,
+			centerMinH: TERMINAL_MIN_H,
 			gap: this.gap,
 		})
 	}
@@ -634,8 +641,23 @@ export class LayoutManager {
 		const now = performance.now()
 		for (const s of this.sats.values()) {
 			const cur = getWindowRect(s.handle)
-			if (!cur || cur.w <= 0 || cur.h <= 0) continue
+			if (!cur || cur.w <= 0 || cur.h <= 0) {
+				s.away = true
+				continue
+			}
 			s.lastRect = cur
+			if (s.away) {
+				s.away = false
+				// A window restored from minimised comes back re-clamped to the terminal's
+				// minimum width, which would read as the user moving it: put an automatic
+				// pane back in its slot instead.
+				if (!s.anchored) {
+					s.observedRect = undefined
+					this.dirty = true
+					this.retileZoneFor(s.dir, true)
+					continue
+				}
+			}
 			if (s.anchored) {
 				if (!sameRect(cur, s.observedRect)) {
 					s.observedRect = cur

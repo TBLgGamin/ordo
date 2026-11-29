@@ -11,6 +11,7 @@
  */
 
 import { dlopen, FFIType, JSCallback, type Pointer, ptr } from "bun:ffi"
+import { TERMINAL_MIN_W } from "../../core/config"
 import { OrdoError } from "../../core/errors"
 import type { Rect, WindowHandle, WindowInfo, WindowManager, WmCapabilities } from "../types"
 
@@ -100,6 +101,7 @@ const SWP_NOSIZE = 0x0001
 const SWP_NOZORDER = 0x0004
 const SWP_NOACTIVATE = 0x0010
 const SWP_ASYNCWINDOWPOS = 0x4000
+const SWP_NOSENDCHANGING = 0x0400
 const MONITOR_DEFAULTTONEAREST = 0x0002
 const GWLP_HWNDPARENT = -8
 const GW_OWNER = 4
@@ -276,6 +278,22 @@ export function getWindowRect(handle: WindowHandle): Rect | null {
 	return { x: left, y: top, w: right - left, h: bottom - top }
 }
 
+/**
+ * SetWindowPos flags for placing a terminal window at `size`.
+ *
+ * Windows Terminal answers a request below its own minimum width by growing the
+ * window back (keeping its left edge): the clamp happens while the window handles
+ * WM_WINDOWPOSCHANGING, so SWP_NOSENDCHANGING skips it and the width sticks.
+ * Hide/show, moves and activation leave it alone; restoring the window from
+ * minimized clamps it again. Only requests below the terminal's minimum width take
+ * the flag (ordo asks for one only when ORDO_MIN_W is set below it), so every
+ * ordinary placement behaves exactly as before. Heights are never forced.
+ */
+export function placementFlags(size: { w: number }, extra = 0): number {
+	const flags = SWP_NOZORDER | SWP_NOACTIVATE | extra
+	return Math.round(size.w) < TERMINAL_MIN_W ? flags | SWP_NOSENDCHANGING : flags
+}
+
 /** Move + resize a window without changing z-order or stealing focus. */
 export function setWindowRect(handle: WindowHandle, rect: Rect): boolean {
 	return user32().SetWindowPos(
@@ -285,7 +303,7 @@ export function setWindowRect(handle: WindowHandle, rect: Rect): boolean {
 		Math.round(rect.y),
 		Math.round(rect.w),
 		Math.round(rect.h),
-		SWP_NOZORDER | SWP_NOACTIVATE,
+		placementFlags(rect),
 	)
 }
 
@@ -297,7 +315,7 @@ export function setWindowRectAsync(handle: WindowHandle, rect: Rect): boolean {
 		Math.round(rect.y),
 		Math.round(rect.w),
 		Math.round(rect.h),
-		SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+		placementFlags(rect, SWP_ASYNCWINDOWPOS),
 	)
 }
 

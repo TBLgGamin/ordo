@@ -148,6 +148,20 @@ describe("planFold", () => {
 			expect(plan.center.y + plan.center.h).toBeLessThanOrEqual(bounds.y + bounds.h + 1)
 		}
 	})
+
+	test("columns forced below the terminal's minimum never plan the center under it", () => {
+		// ORDO_MIN_W=390 against a 478px terminal: a column may be 390 wide, but the center
+		// is a normal terminal window and keeps its own minimum.
+		const bounds: Rect = { x: 0, y: 0, w: 900, h: 1032 }
+		const narrow: FoldOpts = { ...opts, minWinW: 390, minCenterW: 478 }
+		const plan = planFold({ kind: "band-left", bounds }, narrow)
+		expect(plan.center.w).toBe(478)
+		// 900 fits the 478px center plus one 390px column, not two.
+		expect(plan.dirRemap.left).toBe("right")
+		expect(plan.dirRemap.right).toBe("right")
+		// Without a separate center minimum it would shrink along with the tile minimum.
+		expect(planFold({ kind: "band-left", bounds }, { ...opts, minWinW: 390 }).center.w).toBe(432)
+	})
 })
 
 describe("snapBoundsForWork", () => {

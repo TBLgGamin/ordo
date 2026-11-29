@@ -79,10 +79,17 @@ export function slotRects(
 export type ZoneLoad = Record<Direction, number>
 
 export interface FitOpts {
-	/** Narrowest window the terminal emulator accepts. */
+	/** Narrowest tile a satellite gets. */
 	minW: number
-	/** Shortest window the terminal emulator accepts. */
+	/** Shortest tile a satellite gets. */
 	minH: number
+	/**
+	 * Smallest the center itself may become. This is the terminal's own minimum,
+	 * which tiles forced below it (a `minW`/`minH` under the terminal's) must not
+	 * drag the center beneath. Defaults to the tile minimum.
+	 */
+	centerMinW?: number
+	centerMinH?: number
 	gap: number
 }
 
@@ -127,14 +134,14 @@ export function fitCenter(center: Rect, bounds: Rect, load: ZoneLoad, o: FitOpts
 		center.x + center.w,
 		load.left > 0 ? bounds.x + needW : Number.NEGATIVE_INFINITY,
 		load.right > 0 ? bounds.x + bounds.w - needW : Number.POSITIVE_INFINITY,
-		load.up > 0 || load.down > 0 ? needW : o.minW,
+		Math.max(o.centerMinW ?? o.minW, load.up > 0 || load.down > 0 ? needW : 0),
 	)
 	const [y0, y1] = fitSpan(
 		center.y,
 		center.y + center.h,
 		load.up > 0 ? bounds.y + load.up * needH : Number.NEGATIVE_INFINITY,
 		load.down > 0 ? bounds.y + bounds.h - load.down * needH : Number.POSITIVE_INFINITY,
-		o.minH,
+		o.centerMinH ?? o.minH,
 	)
 	return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
