@@ -1,4 +1,8 @@
 ---
+import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+
 interface Props {
 	src: string
 	alt: string
@@ -8,10 +12,23 @@ interface Props {
 }
 
 const { src, alt, class: className, imageClass, loading = "lazy" } = Astro.props
-const webp = src.replace(/\.png$/, ".webp")
+
+/**
+ * `path?v=<content hash>`: the CDN and browsers cache product shots for hours, so a re-rendered
+ * screenshot under the same name would keep showing the old one. The hash changes with the file.
+ */
+function versioned(path: string): string {
+	// builds run from the site root (apps/web), where public/ lives
+	const file = join(process.cwd(), "public", path)
+	const hash = createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 10)
+	return `${path}?v=${hash}`
+}
+
+const png = versioned(src)
+const webp = versioned(src.replace(/\.png$/, ".webp"))
 ---
 
 <picture class:list={["block", className]}>
 	<source srcset={webp} type="image/webp" />
-	<img src={src} alt={alt} loading={loading} decoding="async" class:list={["h-auto w-full object-contain", imageClass]} />
+	<img src={png} alt={alt} loading={loading} decoding="async" class:list={["h-auto w-full object-contain", imageClass]} />
 </picture>
