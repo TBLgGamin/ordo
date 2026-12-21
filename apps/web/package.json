@@ -24,6 +24,6 @@
 		"@lobehub/icons-static-svg": "^1.107.0",
 		"@tailwindcss/vite": "^4.1.0",
 		"simple-icons": "^16.40.0",
-		"typescript": "^5.9.3"
+		"typescript": "^7.1.2"
 	}
 }
