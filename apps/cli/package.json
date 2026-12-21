@@ -19,8 +19,8 @@
 		"typescript": "^7.1.2"
 	},
 	"dependencies": {
-		"@modelcontextprotocol/sdk": "^1.29.0",
-		"@opentui/core": "^0.9.17",
+		"@modelcontextprotocol/sdk": "^1.32.3",
+		"@opentui/core": "^0.9.19",
 		"@xterm/addon-serialize": "^0.14.0",
 		"@xterm/headless": "^6.0.0",
 		"node-llama-cpp": "^3.22.4",
