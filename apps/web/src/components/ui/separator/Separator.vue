@@ -3,13 +3,18 @@ import type { HTMLAttributes } from "vue"
 import { Separator, type SeparatorProps } from "reka-ui"
 import { cn } from "@/lib/utils"
 
-const props = withDefaults(
-	defineProps<SeparatorProps & { class?: HTMLAttributes["class"] }>(),
-	{
-		orientation: "horizontal",
-		decorative: true,
-	},
-)
+// Spelled out instead of `SeparatorProps & {…}`: Vue's SFC compiler cannot
+// resolve imported prop types with TypeScript 7 (vuejs/core#15997).
+interface Props {
+	orientation?: SeparatorProps["orientation"]
+	decorative?: boolean
+	class?: HTMLAttributes["class"]
+}
+
+const props = withDefaults(defineProps<Props>(), {
+	orientation: "horizontal",
+	decorative: true,
+})
 </script>
 
 <template>
