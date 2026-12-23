@@ -4,7 +4,11 @@ import { Primitive, type PrimitiveProps } from "reka-ui"
 import { cn } from "@/lib/utils"
 import { type ButtonVariants, buttonVariants } from "."
 
-interface Props extends PrimitiveProps {
+// Spelled out instead of `extends PrimitiveProps`: Vue's SFC compiler cannot
+// resolve imported prop types with TypeScript 7 (vuejs/core#15997).
+interface Props {
+	as?: PrimitiveProps["as"]
+	asChild?: boolean
 	variant?: ButtonVariants["variant"]
 	size?: ButtonVariants["size"]
 	class?: HTMLAttributes["class"]
